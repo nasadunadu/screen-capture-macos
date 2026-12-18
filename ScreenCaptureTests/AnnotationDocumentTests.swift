@@ -100,6 +100,16 @@ final class AnnotationDocumentTests: XCTestCase {
         XCTAssertTrue(document.nextDrawingColor.isEqual(NSColor.systemGreen))
     }
 
+    func testClearOneShotColorRestoresGlobalDefaultColor() {
+        let document = AnnotationDocument()
+        document.setOneShotColor(.systemYellow)
+
+        document.clearOneShotColor()
+
+        XCTAssertNil(document.oneShotColor)
+        XCTAssertTrue(document.nextDrawingColor.isEqual(NSColor.systemRed))
+    }
+
     func testColorDoesNotMutateSelectedColorlessAnnotation() {
         let document = AnnotationDocument()
         let annotation = element(tool: .spotlight)

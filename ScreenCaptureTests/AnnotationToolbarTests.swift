@@ -8,7 +8,7 @@ final class AnnotationToolbarTests: XCTestCase {
         let tools = AnnotationToolbarView.primaryTools
         XCTAssertEqual(
             tools,
-            [.rectangle, .ellipse, .line, .arrow, .pen, .text]
+            [.rectangle, .ellipse, .line, .arrow, .pen, .text, .mosaic]
         )
         XCTAssertFalse(tools.contains(.select))
         XCTAssertFalse(tools.contains(.spotlight))
@@ -23,15 +23,31 @@ final class AnnotationToolbarTests: XCTestCase {
     }
 
     @MainActor
-    func testFirstToolSelectionImmediatelyPresentsLineWidthOptions() {
-        XCTAssertEqual(
+    func testToolSelectionRequiresSecondClickToPresentStyleOptions() {
+        // First click from idle or another tool activates the tool without obstructing the capture.
+        XCTAssertNil(
+            AnnotationToolbarView.optionsToolAfterSelecting(
+                .rectangle,
+                currentTool: .select,
+                presentedTool: nil
+            )
+        )
+        XCTAssertNil(
             AnnotationToolbarView.optionsToolAfterSelecting(
                 .line,
                 currentTool: .arrow,
                 presentedTool: nil
-            ),
-            .line
+            )
         )
+        // Switching tools while another tool's style sheet is open dismisses it instead of opening a new one.
+        XCTAssertNil(
+            AnnotationToolbarView.optionsToolAfterSelecting(
+                .line,
+                currentTool: .arrow,
+                presentedTool: .arrow
+            )
+        )
+        // Clicking the already-active tool toggles its style options popover.
         XCTAssertEqual(
             AnnotationToolbarView.optionsToolAfterSelecting(
                 .arrow,
@@ -47,12 +63,54 @@ final class AnnotationToolbarTests: XCTestCase {
                 presentedTool: .arrow
             )
         )
+        // Mosaic tool also obeys second-click popover rule (first click never obstructs capture).
+        XCTAssertNil(
+            AnnotationToolbarView.optionsToolAfterSelecting(
+                .mosaic,
+                currentTool: .select,
+                presentedTool: nil
+            )
+        )
+        XCTAssertEqual(
+            AnnotationToolbarView.optionsToolAfterSelecting(
+                .mosaic,
+                currentTool: .mosaic,
+                presentedTool: nil
+            ),
+            .mosaic
+        )
+        XCTAssertNil(
+            AnnotationToolbarView.optionsToolAfterSelecting(
+                .mosaic,
+                currentTool: .mosaic,
+                presentedTool: .mosaic
+            )
+        )
+        // Tools without style options never open a popover.
+        XCTAssertNil(
+            AnnotationToolbarView.optionsToolAfterSelecting(
+                .select,
+                currentTool: .select,
+                presentedTool: nil
+            )
+        )
+    }
+
+    @MainActor
+    func testPopoverOpensAwayFromSelectionAndPresetsStayValid() {
+        XCTAssertEqual(AnnotationToolbarPlacement.belowSelection.popoverArrowEdge, .top)
+        XCTAssertEqual(AnnotationToolbarPlacement.aboveSelection.popoverArrowEdge, .bottom)
+        XCTAssertEqual(AnnotationToolbarView.lineWidthPresets, [2, 4, 8, 14])
+        XCTAssertTrue(AnnotationToolbarView.lineWidthPresets.allSatisfy { (1...18).contains($0) })
+        XCTAssertTrue(AnnotationToolbarView.mosaicStrengthPresets.allSatisfy { (4...36).contains($0) })
+        XCTAssertTrue(AnnotationToolbarView.mosaicBrushWidthPresets.allSatisfy { (8...64).contains($0) })
     }
 
     @MainActor
     func testLineAndArrowUseCenteredPrecisionCursor() {
         XCTAssertTrue(AnnotationPrecisionCursor.isUsed(for: .line))
         XCTAssertTrue(AnnotationPrecisionCursor.isUsed(for: .arrow))
+        XCTAssertTrue(AnnotationPrecisionCursor.isUsed(for: .mosaic))
         XCTAssertFalse(AnnotationPrecisionCursor.isUsed(for: .rectangle))
         XCTAssertFalse(AnnotationPrecisionCursor.isUsed(for: .pen))
         XCTAssertEqual(AnnotationPrecisionCursor.cursor.image.size, AnnotationPrecisionCursor.imageSize)
@@ -71,9 +129,43 @@ final class AnnotationToolbarTests: XCTestCase {
         )
         let size = NSHostingView(rootView: view).fittingSize
 
-        XCTAssertGreaterThan(size.width, 360)
-        XCTAssertLessThan(size.width, 520)
-        XCTAssertLessThanOrEqual(size.height, 48)
+        XCTAssertGreaterThan(size.width, 460)
+        XCTAssertLessThan(size.width, 610)
+        XCTAssertLessThanOrEqual(size.height, 54)
+    }
+
+    @MainActor
+    func testLongCaptureModeToolbarHidesDrawingToolsAndStaysCompact() {
+        let fullSize = NSHostingView(rootView: AnnotationToolbarView(
+            document: AnnotationDocument(),
+            supportsLongCapture: true,
+            allowsAnnotation: true,
+            onLongCapture: {},
+            onSave: {},
+            onSaveAs: {},
+            onCancel: {}
+        )).fittingSize
+        let longCaptureSize = NSHostingView(rootView: AnnotationToolbarView(
+            document: AnnotationDocument(),
+            supportsLongCapture: false,
+            allowsAnnotation: false,
+            onLongCapture: {},
+            onSave: {},
+            onSaveAs: {},
+            onCancel: {}
+        )).fittingSize
+
+        XCTAssertLessThan(longCaptureSize.width, fullSize.width - 150)
+        XCTAssertLessThanOrEqual(longCaptureSize.height, 54)
+    }
+
+    @MainActor
+    func testAllModernAIToolbarIconAssetsLoadFromAppBundle() {
+        for name in AnnotationToolbarView.allToolbarIconAssetNames {
+            let image = NSImage(named: NSImage.Name(name))
+            XCTAssertNotNil(image, "Missing toolbar icon asset: \(name)")
+            XCTAssertGreaterThan(image?.size.width ?? 0, 0, "Empty toolbar icon asset: \(name)")
+        }
     }
 
     @MainActor

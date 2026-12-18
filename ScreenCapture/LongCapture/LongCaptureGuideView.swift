@@ -1,85 +1,42 @@
 import AppKit
 
-enum LongCaptureMaskEdge: Equatable {
-    case top
-    case bottom
-    case left
-    case right
-}
+enum LongCaptureMaskEdge: Equatable { case top, bottom, left, right }
 
-struct LongCaptureMaskDescriptor {
-    let frame: CGRect
-    let innerEdge: LongCaptureMaskEdge
-}
+struct LongCaptureMaskDescriptor { let frame: CGRect; let innerEdge: LongCaptureMaskEdge }
 
 enum LongCaptureLayout {
     static func maskDescriptors(screenFrame: CGRect, selectionFrame: CGRect) -> [LongCaptureMaskDescriptor] {
-        let selection = selectionFrame.intersection(screenFrame)
+        let s = selectionFrame.intersection(screenFrame)
         return [
-            LongCaptureMaskDescriptor(
-                frame: CGRect(
-                    x: screenFrame.minX,
-                    y: selection.maxY,
-                    width: screenFrame.width,
-                    height: max(0, screenFrame.maxY - selection.maxY)
-                ),
-                innerEdge: .top
-            ),
-            LongCaptureMaskDescriptor(
-                frame: CGRect(
-                    x: screenFrame.minX,
-                    y: screenFrame.minY,
-                    width: screenFrame.width,
-                    height: max(0, selection.minY - screenFrame.minY)
-                ),
-                innerEdge: .bottom
-            ),
-            LongCaptureMaskDescriptor(
-                frame: CGRect(
-                    x: screenFrame.minX,
-                    y: selection.minY,
-                    width: max(0, selection.minX - screenFrame.minX),
-                    height: selection.height
-                ),
-                innerEdge: .left
-            ),
-            LongCaptureMaskDescriptor(
-                frame: CGRect(
-                    x: selection.maxX,
-                    y: selection.minY,
-                    width: max(0, screenFrame.maxX - selection.maxX),
-                    height: selection.height
-                ),
-                innerEdge: .right
-            )
+            LongCaptureMaskDescriptor(frame: CGRect(x: screenFrame.minX, y: s.maxY, width: screenFrame.width, height: max(0, screenFrame.maxY - s.maxY)), innerEdge: .top),
+            LongCaptureMaskDescriptor(frame: CGRect(x: screenFrame.minX, y: screenFrame.minY, width: screenFrame.width, height: max(0, s.minY - screenFrame.minY)), innerEdge: .bottom),
+            LongCaptureMaskDescriptor(frame: CGRect(x: screenFrame.minX, y: s.minY, width: max(0, s.minX - screenFrame.minX), height: s.height), innerEdge: .left),
+            LongCaptureMaskDescriptor(frame: CGRect(x: s.maxX, y: s.minY, width: max(0, screenFrame.maxX - s.maxX), height: s.height), innerEdge: .right)
         ].filter { $0.frame.width >= 1 && $0.frame.height >= 1 }
     }
 
     static func previewFrame(visibleFrame: CGRect, selectionFrame: CGRect) -> CGRect? {
-        let gap: CGFloat = 12
-        let desiredWidth = min(selectionFrame.width, visibleFrame.width * 0.48)
-        let minimumUsefulWidth = min(240, desiredWidth)
-        let rightSpace = visibleFrame.maxX - selectionFrame.maxX - gap
-        let leftSpace = selectionFrame.minX - visibleFrame.minX - gap
+        let gap: CGFloat = 12, desiredW = min(selectionFrame.width, visibleFrame.width * 0.48), minUseful = min(240, desiredW)
+        let rightSpace = visibleFrame.maxX - selectionFrame.maxX - gap, leftSpace = selectionFrame.minX - visibleFrame.minX - gap
+        let (x, width): (CGFloat, CGFloat)
+        if rightSpace >= minUseful { width = min(desiredW, rightSpace); x = selectionFrame.maxX + gap }
+        else if leftSpace >= minUseful { width = min(desiredW, leftSpace); x = selectionFrame.minX - width - gap }
+        else { return nil }
+        let h = min(selectionFrame.height, visibleFrame.height - 16)
+        return CGRect(x: x, y: min(max(selectionFrame.maxY - h, visibleFrame.minY + 8), visibleFrame.maxY - h - 8), width: width, height: h)
+    }
 
-        let width: CGFloat
-        let x: CGFloat
-        if rightSpace >= minimumUsefulWidth {
-            width = min(desiredWidth, rightSpace)
-            x = selectionFrame.maxX + gap
-        } else if leftSpace >= minimumUsefulWidth {
-            width = min(desiredWidth, leftSpace)
-            x = selectionFrame.minX - width - gap
-        } else {
-            return nil
-        }
-
-        let height = min(selectionFrame.height, visibleFrame.height - 16)
-        let y = min(
-            max(selectionFrame.maxY - height, visibleFrame.minY + 8),
-            visibleFrame.maxY - height - 8
-        )
-        return CGRect(x: x, y: y, width: width, height: height)
+    static func actionBarFrame(visibleFrame: CGRect, selectionFrame: CGRect) -> CGRect {
+        let h: CGFloat = 62, prefW = min(max(280, selectionFrame.width * 0.68), min(460, visibleFrame.width - 16))
+        let cx = min(max(selectionFrame.midX - prefW / 2, visibleFrame.minX + 8), visibleFrame.maxX - prefW - 8)
+        let belowY = selectionFrame.minY - h - 8, aboveY = selectionFrame.maxY + 8
+        let rSpace = visibleFrame.maxX - selectionFrame.maxX - 8, lSpace = selectionFrame.minX - visibleFrame.minX - 8
+        if belowY >= visibleFrame.minY { return CGRect(x: cx, y: belowY, width: prefW, height: h) }
+        if aboveY + h <= visibleFrame.maxY { return CGRect(x: cx, y: aboveY, width: prefW, height: h) }
+        if rSpace >= 180 { return CGRect(x: selectionFrame.maxX + 8, y: max(visibleFrame.minY + 8, selectionFrame.minY), width: min(prefW, rSpace), height: h) }
+        if lSpace >= 180 { let w = min(prefW, lSpace); return CGRect(x: selectionFrame.minX - w - 8, y: max(visibleFrame.minY + 8, selectionFrame.minY), width: w, height: h) }
+        let cw = min(320, max(120, selectionFrame.width - 16))
+        return CGRect(x: selectionFrame.maxX - cw - 8, y: selectionFrame.minY + 8, width: cw, height: h)
     }
 }
 
@@ -88,60 +45,28 @@ final class LongCaptureMaskView: NSView {
     private let sizeText: String?
 
     init(frame: CGRect, innerEdge: LongCaptureMaskEdge, sizeText: String? = nil) {
-        self.innerEdge = innerEdge
-        self.sizeText = sizeText
-        super.init(frame: frame)
+        self.innerEdge = innerEdge; self.sizeText = sizeText; super.init(frame: frame)
     }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        return nil
-    }
-
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
     override var isOpaque: Bool { false }
 
     override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        NSColor.black.withAlphaComponent(0.48).setFill()
-        bounds.fill()
-
+        NSColor.black.withAlphaComponent(0.48).setFill(); bounds.fill()
         CaptureAppearance.selectionColor.setFill()
-        edgeRect.fill()
-        drawSizeBadgeIfPossible()
-    }
-
-    private var edgeRect: CGRect {
-        let thickness: CGFloat = 3
-        switch innerEdge {
-        case .top:
-            return CGRect(x: 0, y: 0, width: bounds.width, height: thickness)
-        case .bottom:
-            return CGRect(x: 0, y: bounds.maxY - thickness, width: bounds.width, height: thickness)
-        case .left:
-            return CGRect(x: bounds.maxX - thickness, y: 0, width: thickness, height: bounds.height)
-        case .right:
-            return CGRect(x: 0, y: 0, width: thickness, height: bounds.height)
+        let t: CGFloat = 3
+        let edge: CGRect = switch innerEdge {
+        case .top: CGRect(x: 0, y: 0, width: bounds.width, height: t)
+        case .bottom: CGRect(x: 0, y: bounds.maxY - t, width: bounds.width, height: t)
+        case .left: CGRect(x: bounds.maxX - t, y: 0, width: t, height: bounds.height)
+        case .right: CGRect(x: 0, y: 0, width: t, height: bounds.height)
         }
-    }
-
-    private func drawSizeBadgeIfPossible() {
-        guard let sizeText,
-              bounds.width >= 230,
-              bounds.height >= 34 else { return }
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: NSColor.white
-        ]
-        let text = "  \(sizeText)  ·  滚动页面开始采集  "
-        let textSize = text.size(withAttributes: attributes)
-        let badgeSize = CGSize(width: min(textSize.width + 10, bounds.width - 16), height: 28)
-        let y: CGFloat = innerEdge == .top ? 7 : bounds.maxY - badgeSize.height - 7
-        let badgeRect = CGRect(x: 8, y: y, width: badgeSize.width, height: badgeSize.height)
+        edge.fill()
+        guard let sizeText, bounds.width >= 230, bounds.height >= 34 else { return }
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.white]
+        let text = "  \(sizeText)  ·  滚动页面开始采集  ", tSize = text.size(withAttributes: attrs)
+        let badge = CGRect(x: 8, y: innerEdge == .top ? 7 : bounds.maxY - 35, width: min(tSize.width + 10, bounds.width - 16), height: 28)
         CaptureAppearance.selectionColor.withAlphaComponent(0.95).setFill()
-        NSBezierPath(roundedRect: badgeRect, xRadius: 7, yRadius: 7).fill()
-        text.draw(
-            at: CGPoint(x: badgeRect.minX + 5, y: badgeRect.midY - textSize.height / 2),
-            withAttributes: attributes
-        )
+        NSBezierPath(roundedRect: badge, xRadius: 7, yRadius: 7).fill()
+        text.draw(at: CGPoint(x: badge.minX + 5, y: badge.midY - tSize.height / 2), withAttributes: attrs)
     }
 }

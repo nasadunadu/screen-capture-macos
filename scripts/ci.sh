@@ -4,9 +4,13 @@ set -euo pipefail
 
 SCRIPT_DIR=${0:A:h}
 PROJECT_ROOT=${SCRIPT_DIR:h}
-DERIVED_DATA_PATH=${DERIVED_DATA_PATH:-"$PROJECT_ROOT/build/CI"}
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+DERIVED_DATA_PATH=${DERIVED_DATA_PATH:-"$PROJECT_ROOT/build/CI.noindex"}
 DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 export DEVELOPER_DIR
+
+mkdir -p "$PROJECT_ROOT/build" "$DERIVED_DATA_PATH"
+touch "$PROJECT_ROOT/build/.metadata_never_index" "$DERIVED_DATA_PATH/.metadata_never_index"
 
 cd "$PROJECT_ROOT"
 
@@ -101,4 +105,6 @@ VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/C
   shasum -a 256 -c "ScreenCapture-$VERSION-macos-arm64.zip.sha256"
 )
 
+"$LSREGISTER" -u "$DEBUG_APP" >/dev/null 2>&1 || true
+"$LSREGISTER" -u "$APP" >/dev/null 2>&1 || true
 echo "Validated ScreenCapture.app ($ARCHITECTURES)"

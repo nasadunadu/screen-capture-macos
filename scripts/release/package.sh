@@ -39,8 +39,9 @@ for output in "$DMG" "$ZIP" "$DMG_CHECKSUM" "$ZIP_CHECKSUM"; do
   test ! -e "$output" || { echo "Output already exists: $output" >&2; exit 1; }
 done
 
-TEMP_DIR=$(mktemp -d /tmp/screencapture-package.XXXXXX)
-trap 'rm -rf "$TEMP_DIR"' EXIT
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+TEMP_DIR=$(mktemp -d /tmp/screencapture-package.noindex.XXXXXX)
+trap '"$LSREGISTER" -u "$TEMP_DIR/ScreenCapture $VERSION/ScreenCapture.app" >/dev/null 2>&1 || true; rm -rf "$TEMP_DIR"' EXIT
 
 STAGING_DIR="$TEMP_DIR/ScreenCapture $VERSION"
 TEMP_DMG="$TEMP_DIR/$BASENAME.dmg"

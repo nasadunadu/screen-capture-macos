@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import XCTest
 @testable import ScreenCapture
 
@@ -98,5 +99,24 @@ final class ImageExporterTests: XCTestCase {
             ImageExportPlan.defaultAction(.both, copyAfterSave: true),
             ImageExportPlan(writesFile: true, copiesToClipboard: true)
         )
+    }
+
+    func testRetinaPasteboardImageAndPNGUseLogicalPointSizeAnd144DPI() throws {
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: 400, height: 200, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let image = try XCTUnwrap(ctx.makeImage())
+
+        let pbImage = ImageExporter.pasteboardImage(for: image, scale: 2)
+        XCTAssertEqual(pbImage.size, NSSize(width: 200, height: 100))
+
+        let png = try XCTUnwrap(ImageExporter.pngData(for: image, scale: 2))
+        let src = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))
+        let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any])
+        let dpiW = try XCTUnwrap(props[kCGImagePropertyDPIWidth] as? Double)
+        let dpiH = try XCTUnwrap(props[kCGImagePropertyDPIHeight] as? Double)
+        XCTAssertEqual(dpiW, 144, accuracy: 1.0)
+        XCTAssertEqual(dpiH, 144, accuracy: 1.0)
     }
 }

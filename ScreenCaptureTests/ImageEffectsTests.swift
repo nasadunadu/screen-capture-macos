@@ -44,7 +44,28 @@ final class ImageEffectsTests: XCTestCase {
         }
     }
 
-    private func options(cornerRadius: CGFloat, shadowEnabled: Bool) -> ExportOptions {
+    func testDisplayP3ColorSpaceIsPreservedByDefaultAndConvertedWhenForceSRGBEnabled() throws {
+        XCTAssertEqual(ScreenCaptureService.preferredColorSpaceName(supportsDisplayP3: true, forceSRGB: false), CGColorSpace.displayP3)
+        XCTAssertEqual(ScreenCaptureService.preferredColorSpaceName(supportsDisplayP3: false, forceSRGB: false), CGColorSpace.sRGB)
+        XCTAssertEqual(ScreenCaptureService.preferredColorSpaceName(supportsDisplayP3: true, forceSRGB: true), CGColorSpace.sRGB)
+
+        let p3 = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+            space: p3, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(colorSpace: p3, components: [1, 0, 0, 1])!)
+        ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+        let p3Image = try XCTUnwrap(ctx.makeImage())
+
+        let preserved = ImageEffects.apply(to: p3Image, options: options(cornerRadius: 6, shadowEnabled: false, forceSRGB: false))
+        XCTAssertEqual(preserved.colorSpace?.name, CGColorSpace.displayP3)
+
+        let converted = ImageEffects.apply(to: p3Image, options: options(cornerRadius: 0, shadowEnabled: false, forceSRGB: true))
+        XCTAssertEqual(converted.colorSpace?.name, CGColorSpace.sRGB)
+    }
+
+    private func options(cornerRadius: CGFloat, shadowEnabled: Bool, forceSRGB: Bool = false) -> ExportOptions {
         ExportOptions(
             format: .png,
             jpegQuality: 0.92,
@@ -52,7 +73,8 @@ final class ImageEffectsTests: XCTestCase {
             copyAfterSave: false,
             playSound: false,
             cornerRadius: cornerRadius,
-            shadowEnabled: shadowEnabled
+            shadowEnabled: shadowEnabled,
+            forceSRGB: forceSRGB
         )
     }
 

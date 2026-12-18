@@ -3,20 +3,13 @@ import ImageIO
 import UniformTypeIdentifiers
 
 struct ImageExportPlan: Equatable {
-    let writesFile: Bool
-    let copiesToClipboard: Bool
+    let writesFile, copiesToClipboard: Bool
 
-    static func defaultAction(
-        _ action: DefaultExportAction,
-        copyAfterSave: Bool
-    ) -> ImageExportPlan {
+    static func defaultAction(_ action: DefaultExportAction, copyAfterSave: Bool) -> ImageExportPlan {
         switch action {
-        case .clipboard:
-            ImageExportPlan(writesFile: false, copiesToClipboard: true)
-        case .file:
-            ImageExportPlan(writesFile: true, copiesToClipboard: copyAfterSave)
-        case .both:
-            ImageExportPlan(writesFile: true, copiesToClipboard: true)
+        case .clipboard: ImageExportPlan(writesFile: false, copiesToClipboard: true)
+        case .file:      ImageExportPlan(writesFile: true, copiesToClipboard: copyAfterSave)
+        case .both:      ImageExportPlan(writesFile: true, copiesToClipboard: true)
         }
     }
 }
@@ -26,70 +19,58 @@ final class ImageExporter {
     static let shared = ImageExporter()
 
     private let settings: AppSettings
-    private let copyImage: @MainActor (CGImage) -> Void
+    private let copyImage: @MainActor (CGImage, CGFloat) -> Void
     private let applyEffects: @Sendable (CGImage, ExportOptions) -> CGImage
     private let now: () -> Date
     private var reservedDestinations: Set<URL> = []
+    private let formatter: DateFormatter = {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian); f.dateFormat = "yyyy-MM-dd_HH-mm-ss"; return f
+    }()
 
     init(
         settings: AppSettings = .shared,
-        copyImage: @escaping @MainActor (CGImage) -> Void = { ImageExporter.copyProcessedImage($0) },
+        copyImage: (@MainActor (CGImage) -> Void)? = nil,
         applyEffects: @escaping @Sendable (CGImage, ExportOptions) -> CGImage = { ImageEffects.apply(to: $0, options: $1) },
         now: @escaping () -> Date = Date.init
     ) {
         self.settings = settings
-        self.copyImage = copyImage
-        self.applyEffects = applyEffects
-        self.now = now
+        self.copyImage = copyImage.map { fn in { img, _ in fn(img) } } ?? { ImageExporter.copyProcessedImage($0, scale: $1) }
+        self.applyEffects = applyEffects; self.now = now
     }
 
-    private let formatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        return formatter
-    }()
-
-    func performDefaultAction(image: CGImage) async throws -> URL? {
+    func performDefaultAction(image: CGImage, scale: CGFloat? = nil) async throws -> URL? {
         try Task.checkCancellation()
+        let resolvedScale = Self.normalizedScale(scale ?? NSScreen.main?.backingScaleFactor ?? 2)
         let options = settings.exportOptions
-        let plan = ImageExportPlan.defaultAction(
-            settings.defaultAction,
-            copyAfterSave: options.copyAfterSave
-        )
-        let destination = plan.writesFile ? nextAvailableURL(options: options) : nil
-        if let destination { reservedDestinations.insert(destination) }
-        defer { if let destination { reservedDestinations.remove(destination) } }
-        let processed = try await process(image, options: options, destination: destination)
-
+        let plan = ImageExportPlan.defaultAction(settings.defaultAction, copyAfterSave: options.copyAfterSave)
+        let dest = plan.writesFile ? nextAvailableURL(options: options) : nil
+        if let dest { reservedDestinations.insert(dest) }
+        defer { if let dest { reservedDestinations.remove(dest) } }
+        let processed = try await process(image, options: options, destination: dest, scale: resolvedScale)
         try Task.checkCancellation()
-        if plan.copiesToClipboard { copyImage(processed) }
-        playSoundIfNeeded(options: options)
-        return destination
+        if plan.copiesToClipboard { copyImage(processed, resolvedScale) }
+        if options.playSound { NSSound(named: "Glass")?.play() }
+        return dest
     }
 
-    func saveAs(image: CGImage) async throws -> URL? {
+    func saveAs(image: CGImage, scale: CGFloat? = nil) async throws -> URL? {
         try Task.checkCancellation()
+        let resolvedScale = Self.normalizedScale(scale ?? NSScreen.main?.backingScaleFactor ?? 2)
         let options = settings.exportOptions
         let panel = NSSavePanel()
         panel.allowedContentTypes = [options.format == .png ? .png : .jpeg]
-        panel.nameFieldStringValue = defaultFilename(options: options)
+        panel.nameFieldStringValue = "ScreenCapture_\(formatter.string(from: now())).\(options.format.fileExtension)"
         panel.directoryURL = options.directoryURL
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
-
         try Task.checkCancellation()
-        _ = try await process(image, options: options, destination: url)
+        _ = try await process(image, options: options, destination: url, scale: resolvedScale)
         try Task.checkCancellation()
-        playSoundIfNeeded(options: options)
+        if options.playSound { NSSound(named: "Glass")?.play() }
         return url
     }
 
-    private func process(
-        _ image: CGImage,
-        options: ExportOptions,
-        destination: URL?
-    ) async throws -> CGImage {
+    private func process(_ image: CGImage, options: ExportOptions, destination: URL?, scale: CGFloat) async throws -> CGImage {
         let applyEffects = self.applyEffects
         try Task.checkCancellation()
         let worker = Task.detached(priority: .userInitiated) {
@@ -97,88 +78,96 @@ final class ImageExporter {
             let processed = applyEffects(image, options)
             try Task.checkCancellation()
             if let destination {
-                try FileManager.default.createDirectory(
-                    at: destination.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                let data = try Self.encodedData(for: processed, options: options)
+                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let data = try Self.encodedData(for: processed, options: options, scale: scale)
                 try Task.checkCancellation()
                 try data.write(to: destination, options: .atomic)
             }
             return processed
         }
-        // Detached work does not inherit its caller's cancellation automatically.
         return try await withTaskCancellationHandler {
-            let result = try await worker.value
-            try Task.checkCancellation()
-            return result
-        } onCancel: {
-            worker.cancel()
+            let result = try await worker.value; try Task.checkCancellation(); return result
+        } onCancel: { worker.cancel() }
+    }
+
+    nonisolated static func normalizedScale(_ scale: CGFloat) -> CGFloat {
+        (scale.isFinite && scale >= 1) ? scale : 1
+    }
+
+    nonisolated static func logicalSize(for image: CGImage, scale: CGFloat) -> NSSize {
+        let s = normalizedScale(scale)
+        return NSSize(width: CGFloat(image.width) / s, height: CGFloat(image.height) / s)
+    }
+
+    nonisolated static func pasteboardImage(for image: CGImage, scale: CGFloat) -> NSImage {
+        let size = logicalSize(for: image, scale: scale)
+        let rep = NSBitmapImageRep(cgImage: image)
+        rep.size = size
+        let nsImage = NSImage(size: size)
+        nsImage.addRepresentation(rep)
+        return nsImage
+    }
+
+    nonisolated static func pngData(for image: CGImage, scale: CGFloat) -> Data? {
+        let s = normalizedScale(scale)
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        let dpi = 72.0 * s
+        let props: CFDictionary = [
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi
+        ] as CFDictionary
+        CGImageDestinationAddImage(dest, image, props)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+
+    private static func copyProcessedImage(_ image: CGImage, scale: CGFloat) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let item = NSPasteboardItem()
+        let nsImage = pasteboardImage(for: image, scale: scale)
+        if let png = pngData(for: image, scale: scale) {
+            item.setData(png, forType: .png)
+        }
+        if let tiff = nsImage.tiffRepresentation {
+            item.setData(tiff, forType: .tiff)
+        }
+        if !item.types.isEmpty {
+            pb.writeObjects([item])
+        } else {
+            pb.writeObjects([nsImage])
         }
     }
 
-    private static func copyProcessedImage(_ image: CGImage) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.writeObjects([NSImage(cgImage: image, size: .zero)])
-    }
-
     private func nextAvailableURL(options: ExportOptions) -> URL {
-        let baseName = "ScreenCapture_\(formatter.string(from: now()))"
-        var url = options.directoryURL
-            .appendingPathComponent(baseName)
-            .appendingPathExtension(options.format.fileExtension)
-        var suffix = 2
+        let base = "ScreenCapture_\(formatter.string(from: now()))", ext = options.format.fileExtension
+        var url = options.directoryURL.appendingPathComponent(base).appendingPathExtension(ext), suffix = 2
         while reservedDestinations.contains(url) || FileManager.default.fileExists(atPath: url.path) {
-            url = options.directoryURL
-                .appendingPathComponent("\(baseName)_\(suffix)")
-                .appendingPathExtension(options.format.fileExtension)
-            suffix += 1
+            url = options.directoryURL.appendingPathComponent("\(base)_\(suffix)").appendingPathExtension(ext); suffix += 1
         }
         return url
     }
 
-    private func defaultFilename(options: ExportOptions) -> String {
-        "ScreenCapture_\(formatter.string(from: now())).\(options.format.fileExtension)"
-    }
-
-    nonisolated private static func encodedData(
-        for image: CGImage,
-        options: ExportOptions
-    ) throws -> Data {
-        let data = NSMutableData()
-        let type: UTType = options.format == .png ? .png : .jpeg
-        guard let destination = CGImageDestinationCreateWithData(
-            data,
-            type.identifier as CFString,
-            1,
-            nil
-        ) else { throw ExportError.encodingFailed }
-
-        let properties: CFDictionary?
-        switch options.format {
-        case .png:
-            properties = nil
-        case .jpeg:
-            properties = [
-                kCGImageDestinationLossyCompressionQuality: options.jpegQuality
-            ] as CFDictionary
+    nonisolated static func encodedData(for image: CGImage, options: ExportOptions, scale: CGFloat = 1) throws -> Data {
+        let data = NSMutableData(), type: UTType = options.format == .png ? .png : .jpeg
+        guard let dest = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else { throw ExportError.encodingFailed }
+        let target = options.format == .jpeg ? ImageEffects.flattenOpaque(image) : image
+        let dpi = 72.0 * normalizedScale(scale)
+        var propDict: [CFString: Any] = [
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi
+        ]
+        if options.format == .jpeg {
+            propDict[kCGImageDestinationLossyCompressionQuality] = options.jpegQuality
         }
-        CGImageDestinationAddImage(destination, image, properties)
-        guard CGImageDestinationFinalize(destination) else {
-            throw ExportError.encodingFailed
-        }
+        CGImageDestinationAddImage(dest, target, propDict as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { throw ExportError.encodingFailed }
         return data as Data
-    }
-
-    private func playSoundIfNeeded(options: ExportOptions) {
-        guard options.playSound else { return }
-        NSSound(named: "Glass")?.play()
     }
 }
 
 enum ExportError: LocalizedError {
     case encodingFailed
-
     var errorDescription: String? { "无法编码截图图片。" }
 }

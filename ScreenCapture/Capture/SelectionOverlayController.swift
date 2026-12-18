@@ -1,17 +1,8 @@
 import AppKit
 import SwiftUI
 
-enum SelectionResult {
-    case region(RegionSelectionResult)
-    case window(WindowCandidate)
-}
-
-enum RegionSelectionAction {
-    case edit(initialTool: AnnotationTool?)
-    case defaultExport
-    case saveAs
-    case longCapture
-}
+enum SelectionResult { case region(RegionSelectionResult), window(WindowCandidate) }
+enum RegionSelectionAction: Equatable { case edit(initialTool: AnnotationTool?), defaultExport, saveAs, longCapture }
 
 struct RegionSelectionResult {
     let rect: CGRect
@@ -26,547 +17,303 @@ final class SelectionOverlayController: NSObject {
     private let mode: CaptureMode
     private var panel: EditorPanel?
     private weak var selectionView: SelectionOverlayView?
-    private let annotationDocument = AnnotationDocument()
+    private let document = AnnotationDocument()
+    private let toolbarState = AnnotationToolbarPresentationState()
     var onResult: ((SelectionResult) -> Void)?
     var onCancel: (() -> Void)?
 
     init(snapshot: DisplaySnapshot, mode: CaptureMode) {
-        self.snapshot = snapshot
-        self.mode = mode
-        super.init()
+        self.snapshot = snapshot; self.mode = mode; super.init()
     }
 
     func present() {
         let frame = snapshot.screen.frame
-        let panel = EditorPanel(
-            contentRect: frame,
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .screenSaver
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let panel = EditorPanel.makeOverlay(frame: frame, styleMask: [.borderless])
         panel.acceptsMouseMovedEvents = true
-        panel.hidesOnDeactivate = false
-
-        let view = SelectionOverlayView(
-            frame: CGRect(origin: .zero, size: frame.size),
-            snapshot: snapshot,
-            mode: mode,
-            document: annotationDocument
-        )
-        view.onResult = { [weak self] result in
-            self?.finish(with: result)
-        }
-        view.onConfirm = { [weak self] in
-            guard let self else { return }
-            let action: RegionSelectionAction = mode == .longCapture ? .longCapture : .defaultExport
-            selectionView?.complete(action: action, style: annotationDocument.style)
-        }
-        view.onCancel = { [weak self] in
-            self?.cancel()
-        }
-
-        let toolbarView = AnnotationToolbarView(
-            document: annotationDocument,
-            supportsLongCapture: true,
-            onLongCapture: { [weak self] in
-                self?.selectionView?.complete(
-                    action: .longCapture,
-                    style: self?.annotationDocument.style ?? AnnotationStyle()
-                )
-            },
-            onSave: { [weak self] in
-                guard let self else { return }
-                let action: RegionSelectionAction = mode == .longCapture ? .longCapture : .defaultExport
-                self.selectionView?.complete(action: action, style: self.annotationDocument.style)
-            },
-            onSaveAs: { [weak self] in
-                self?.selectionView?.complete(
-                    action: .saveAs,
-                    style: self?.annotationDocument.style ?? AnnotationStyle()
-                )
-            },
+        let view = SelectionOverlayView(frame: CGRect(origin: .zero, size: frame.size), snapshot: snapshot, mode: mode, document: document, toolbarPresentationState: toolbarState)
+        let defaultAction: RegionSelectionAction = mode == .longCapture ? .longCapture : .defaultExport
+        view.onResult = { [weak self] in self?.finish(with: $0) }
+        view.onConfirm = { [weak self] in guard let self else { return }; selectionView?.complete(action: defaultAction, style: document.style) }
+        view.onCancel = { [weak self] in self?.cancel() }
+        let toolbar = AnnotationToolbarView(
+            document: document, presentationState: toolbarState, supportsLongCapture: mode != .longCapture,
+            allowsAnnotation: mode != .longCapture,
+            onLongCapture: { [weak self] in self?.selectionView?.complete(action: .longCapture, style: self?.document.style ?? AnnotationStyle()) },
+            onSave: { [weak self] in guard let self else { return }; selectionView?.complete(action: defaultAction, style: document.style) },
+            onSaveAs: { [weak self] in self?.selectionView?.complete(action: .saveAs, style: self?.document.style ?? AnnotationStyle()) },
             onCancel: { [weak self] in self?.cancel() }
         )
-        view.installToolbar(NSHostingView(rootView: toolbarView))
+        view.installToolbar(NSHostingView(rootView: toolbar))
         panel.contentView = view
-        self.panel = panel
-        selectionView = view
+        self.panel = panel; selectionView = view
         NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(view)
+        panel.makeKeyAndOrderFront(nil); panel.makeFirstResponder(view)
     }
 
     func selectPreset(size: CGSize) {
-        let canvas = snapshot.screen.frame.size
-        let pointer = NSEvent.mouseLocation
-        let local = CGPoint(x: pointer.x - snapshot.screen.frame.minX, y: pointer.y - snapshot.screen.frame.minY)
-        var rect = CGRect(
-            x: local.x - size.width / 2,
-            y: local.y - size.height / 2,
-            width: min(size.width, canvas.width),
-            height: min(size.height, canvas.height)
+        let canvas = snapshot.screen.frame.size, p = NSEvent.mouseLocation
+        let w = min(size.width, canvas.width), h = min(size.height, canvas.height)
+        let rect = CGRect(
+            x: min(max(0, p.x - snapshot.screen.frame.minX - w / 2), canvas.width - w),
+            y: min(max(0, p.y - snapshot.screen.frame.minY - h / 2), canvas.height - h),
+            width: w, height: h
         )
-        rect.origin.x = min(max(0, rect.origin.x), canvas.width - rect.width)
-        rect.origin.y = min(max(0, rect.origin.y), canvas.height - rect.height)
-        guard let image = CaptureGeometry.crop(image: snapshot.image, selection: rect, canvasSize: canvas) else {
-            cancel()
-            return
-        }
-        finish(with: .region(RegionSelectionResult(
-            rect: rect,
-            image: image,
-            style: annotationDocument.style,
-            action: .edit(initialTool: nil)
-        )))
+        guard let img = CaptureGeometry.crop(image: snapshot.image, selection: rect, canvasSize: canvas) else { cancel(); return }
+        finish(with: .region(RegionSelectionResult(rect: rect, image: img, style: document.style, action: .edit(initialTool: nil))))
     }
 
     func selectPrevious(rect: CGRect) {
-        let bounds = CGRect(origin: .zero, size: snapshot.screen.frame.size)
-        let clamped = rect.intersection(bounds)
-        guard clamped.width > 4,
-              clamped.height > 4,
-              let image = CaptureGeometry.crop(
-                image: snapshot.image,
-                selection: clamped,
-                canvasSize: snapshot.screen.frame.size
-              ) else {
-            cancel()
-            return
+        let clamped = rect.intersection(CGRect(origin: .zero, size: snapshot.screen.frame.size))
+        guard clamped.width > 4, clamped.height > 4,
+              let img = CaptureGeometry.crop(image: snapshot.image, selection: clamped, canvasSize: snapshot.screen.frame.size) else {
+            present(); return
         }
-        finish(with: .region(RegionSelectionResult(
-            rect: clamped,
-            image: image,
-            style: annotationDocument.style,
-            action: .edit(initialTool: nil)
-        )))
+        finish(with: .region(RegionSelectionResult(rect: clamped, image: img, style: document.style, action: .edit(initialTool: nil))))
     }
 
-    private func finish(with result: SelectionResult) {
-        let panelToRetire = panel
-        panel = nil
-        selectionView?.tearDownSubviews()
-        selectionView = nil
-        EditorPanel.retire(panelToRetire)
-        onResult?(result)
-    }
+    private func finish(with result: SelectionResult) { teardown(); onResult?(result) }
+    func cancel() { teardown(); onCancel?() }
 
-    func cancel() {
-        let panelToRetire = panel
-        panel = nil
-        selectionView?.tearDownSubviews()
-        selectionView = nil
-        EditorPanel.retire(panelToRetire)
-        onCancel?()
+    private func teardown() {
+        AnnotationColorPanelPresenter.shared.dismiss()
+        let p = panel; panel = nil
+        selectionView?.tearDownSubviews(); selectionView = nil
+        EditorPanel.retire(p)
     }
 }
 
 @MainActor
 final class SelectionOverlayView: NSView {
-    private enum DragOperation: Equatable {
-        case creating
-        case moving
-        case resizing(SelectionHandle)
-    }
+    private enum DragOp: Equatable { case creating, moving, resizing(SelectionHandle) }
 
     private let screen: NSScreen
     private let sourceImage: CGImage
     private let windows: [WindowCandidate]
     private let mode: CaptureMode
     private let document: AnnotationDocument
-    private let backgroundImage: NSImage
-    private var selection: CGRect = .zero
-    private var dragOrigin: CGPoint?
-    private var selectionAtDragStart: CGRect = .zero
-    private var dragOperation: DragOperation?
-    private var hoveredWindow: WindowCandidate?
+    private let toolbarState: AnnotationToolbarPresentationState
+    private let backgroundLayer = CALayer(), dimLayer = CAShapeLayer()
+    private var selection: CGRect = .zero, selectionAtDragStart: CGRect = .zero
+    private var dragOrigin: CGPoint?, dragOp: DragOp?, hoveredWindow: WindowCandidate?
     private weak var annotationCanvas: AnnotationCanvasView?
-    // The toolbar is owned by the overlay root for the entire selection/edit
-    // lifecycle. Keeping one strong view in one window removes the former
-    // second-window focus and z-order race after the first annotation stroke.
-    private var toolbarHostingView: NSView?
+    private var toolbarHost: NSView?, cachedToolbarSize: CGSize?
     var onResult: ((SelectionResult) -> Void)?
-    var onConfirm: (() -> Void)?
-    var onCancel: (() -> Void)?
+    var onConfirm, onCancel: (() -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
 
-    convenience init(frame: CGRect, snapshot: DisplaySnapshot, mode: CaptureMode, document: AnnotationDocument) {
-        self.init(frame: frame, image: snapshot.image, screen: snapshot.screen,
-                  windows: snapshot.windows, mode: mode, document: document)
+    convenience init(frame: CGRect, snapshot: DisplaySnapshot, mode: CaptureMode, document: AnnotationDocument, toolbarPresentationState: AnnotationToolbarPresentationState = AnnotationToolbarPresentationState()) {
+        self.init(frame: frame, image: snapshot.image, screen: snapshot.screen, windows: snapshot.windows, mode: mode, document: document, toolbarPresentationState: toolbarPresentationState)
     }
 
-    init(frame: CGRect, image: CGImage, screen: NSScreen, windows: [WindowCandidate],
-         mode: CaptureMode, document: AnnotationDocument) {
-        self.screen = screen
-        self.sourceImage = image
-        self.windows = windows
-        self.mode = mode
-        self.document = document
-        backgroundImage = NSImage(cgImage: image, size: frame.size)
+    init(frame: CGRect, image: CGImage, screen: NSScreen, windows: [WindowCandidate], mode: CaptureMode, document: AnnotationDocument, toolbarPresentationState: AnnotationToolbarPresentationState = AnnotationToolbarPresentationState()) {
+        self.screen = screen; self.sourceImage = image; self.windows = windows
+        self.mode = mode; self.document = document; self.toolbarState = toolbarPresentationState
         super.init(frame: frame)
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.activeAlways, .mouseMoved, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        ))
+        wantsLayer = true
+        backgroundLayer.contents = image; backgroundLayer.contentsGravity = .resize; backgroundLayer.frame = bounds; backgroundLayer.zPosition = -2
+        dimLayer.fillRule = .evenOdd; dimLayer.fillColor = NSColor.black.withAlphaComponent(0.48).cgColor; dimLayer.frame = bounds; dimLayer.zPosition = -1
+        layer?.addSublayer(backgroundLayer); layer?.addSublayer(dimLayer)
+        updateDimMask()
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseMoved, .inVisibleRect], owner: self, userInfo: nil))
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { nil }
+    @available(*, unavailable) required init?(coder: NSCoder) { nil }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard mode != .window,
-              selection.width >= 6,
-              selection.height >= 6 else { return super.hitTest(point) }
-        if let toolbarHostingView, !toolbarHostingView.isHidden,
-           toolbarHostingView.frame.contains(point) { return super.hitTest(point) }
-        if shadowControlFrame(for: selection).contains(point) {
-            return self
-        }
-        if document.elements.isEmpty,
-           SelectionGeometry.handle(at: point, in: selection) != nil {
-            return self
-        }
-        if document.tool == .select, document.elements.isEmpty, selection.contains(point) {
-            return self
-        }
+        guard mode != .window, selection.width >= 6, selection.height >= 6 else { return super.hitTest(point) }
+        if let toolbarHost, !toolbarHost.isHidden, toolbarHost.frame.contains(point) { return super.hitTest(point) }
+        if shadowControlFrame(for: selection).contains(point) { return self }
+        if document.elements.isEmpty, SelectionGeometry.handle(at: point, in: selection) != nil { return self }
+        if document.tool == .select, document.elements.isEmpty, selection.contains(point) { return self }
         return super.hitTest(point)
     }
 
-    override func resetCursorRects() {
-        // AppKit invokes this callback during display-cycle tracking-area
-        // updates.  Mutating cursor rects while the selection view is being
-        // resized or while the annotation canvas is installed can raise an
-        // Objective-C exception inside NSView and terminate the app.  The
-        // selection itself still uses explicit hit-testing, so cursor rects
-        // are cosmetic and are intentionally left to AppKit's stable default.
-    }
+    override func resetCursorRects() {}
 
     override func draw(_ dirtyRect: NSRect) {
-        backgroundImage.draw(in: bounds, from: .zero, operation: .copy, fraction: 1)
-        NSColor.black.withAlphaComponent(0.48).setFill()
-        bounds.fill()
-
-        let visibleSelection = mode == .window ? hoveredWindow?.localFrame ?? .zero : selection
-        guard visibleSelection.width > 0, visibleSelection.height > 0 else {
-            drawHint()
+        let visible = activeSelectionRect
+        guard visible.width > 0, visible.height > 0 else {
+            let hint = mode == .window
+                ? "移动光标并点击窗口 · Esc 取消"
+                : (mode == .longCapture ? "拖动选择长截图区域 · 松开后可调整 · 回车开始滚动 · Esc 取消" : "拖动选择截图区域 · 松开后可调整 · Esc 取消")
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 14, weight: .medium), .foregroundColor: NSColor.white]
+            let s = hint.size(withAttributes: attrs)
+            drawBadge(hint, in: CGRect(x: bounds.midX - s.width / 2 - 14, y: bounds.midY - 19, width: s.width + 28, height: 38),
+                      fill: NSColor.black.withAlphaComponent(0.72), radius: 9, attrs: attrs, centered: true)
             return
         }
-
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(rect: visibleSelection).addClip()
-        backgroundImage.draw(in: bounds, from: .zero, operation: .copy, fraction: 1)
-        NSGraphicsContext.restoreGraphicsState()
-
-        let border = NSBezierPath(rect: visibleSelection.insetBy(dx: 0.5, dy: 0.5))
-        border.lineWidth = 2
-        CaptureAppearance.selectionColor.setStroke()
-        border.stroke()
-        drawCornerBrackets(for: visibleSelection)
-        if mode != .window { drawSelectionHeader(for: visibleSelection) }
+        let border = NSBezierPath(rect: visible.insetBy(dx: 0.5, dy: 0.5))
+        border.lineWidth = 2; CaptureAppearance.selectionColor.setStroke(); border.stroke()
+        drawCornerBrackets(for: visible)
+        if mode != .window { drawSelectionHeader(for: visible) }
     }
 
     override func mouseMoved(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
+        let p = convert(event.locationInWindow, from: nil)
         guard mode == .window else {
-            if document.tool == .select, document.elements.isEmpty, selection.contains(point) {
-                NSCursor.openHand.set()
-            }
+            if document.tool == .select, document.elements.isEmpty, selection.width >= 6, selection.contains(p) { NSCursor.openHand.set() }
+            else if selection.width >= 6 { NSCursor.arrow.set() }
             return
         }
-        hoveredWindow = windows.first(where: { $0.localFrame.contains(point) })
-        needsDisplay = true
+        let next = windows.first { $0.localFrame.contains(p) }
+        if next?.window.windowID != hoveredWindow?.window.windowID { hoveredWindow = next; updateDimMask(); needsDisplay = true }
     }
 
     override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        if mode == .window {
-            if let hoveredWindow { onResult?(.window(hoveredWindow)) }
-            return
+        let p = convert(event.locationInWindow, from: nil)
+        if mode == .window { if let hoveredWindow { onResult?(.window(hoveredWindow)) }; return }
+        if selection.width >= 6, selection.height >= 6, shadowControlFrame(for: selection).contains(p) {
+            AppSettings.shared.shadowEnabled.toggle(); needsDisplay = true; return
         }
-
-        if selection.width >= 6,
-           selection.height >= 6,
-           shadowControlFrame(for: selection).contains(point) {
-            AppSettings.shared.shadowEnabled.toggle()
-            needsDisplay = true
-            return
-        }
-
-        // Once annotation begins the selected crop is fixed. Interior events
-        // belong to the canvas; stray clicks outside it must not discard work.
         if annotationCanvas != nil, !document.elements.isEmpty { return }
-
-        dragOrigin = point
-        selectionAtDragStart = selection
-        if document.elements.isEmpty,
-           selection.width >= 6,
-           selection.height >= 6,
-           let handle = SelectionGeometry.handle(at: point, in: selection) {
-            dragOperation = .resizing(handle)
-            annotationCanvas?.isHidden = true
-        } else if document.tool == .select, document.elements.isEmpty,
-                  selection.contains(point), selection.width >= 6, selection.height >= 6 {
-            dragOperation = .moving
-            annotationCanvas?.isHidden = true
-            NSCursor.closedHand.set()
+        dragOrigin = p; selectionAtDragStart = selection; annotationCanvas?.isHidden = true
+        if document.elements.isEmpty, selection.width >= 6, selection.height >= 6, let h = SelectionGeometry.handle(at: p, in: selection) {
+            dragOp = .resizing(h)
+        } else if document.tool == .select, document.elements.isEmpty, selection.width >= 6, selection.height >= 6, selection.contains(p) {
+            dragOp = .moving; NSCursor.closedHand.set()
         } else {
-            dragOperation = .creating
-            annotationCanvas?.isHidden = true
-            selection = CGRect(origin: point, size: .zero)
-            selectionAtDragStart = selection
+            dragOp = .creating; selection = CGRect(origin: p, size: .zero); selectionAtDragStart = selection
         }
-        needsDisplay = true
+        updateDimMask(); needsDisplay = true
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let dragOrigin, let dragOperation, mode != .window else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        switch dragOperation {
-        case .creating:
-            selection = CGRect(
-                x: min(dragOrigin.x, point.x),
-                y: min(dragOrigin.y, point.y),
-                width: abs(point.x - dragOrigin.x),
-                height: abs(point.y - dragOrigin.y)
-            ).intersection(bounds)
-        case .moving:
-            NSCursor.closedHand.set()
-            selection = SelectionGeometry.moved(
-                rect: selectionAtDragStart,
-                by: CGSize(width: point.x - dragOrigin.x, height: point.y - dragOrigin.y),
-                inside: bounds
-            )
-        case let .resizing(handle):
-            selection = SelectionGeometry.resized(
-                rect: selectionAtDragStart,
-                handle: handle,
-                to: point,
-                inside: bounds
-            )
+        guard let o = dragOrigin, let dragOp, mode != .window else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        switch dragOp {
+        case .creating: selection = CGRect(x: min(o.x, p.x), y: min(o.y, p.y), width: abs(p.x - o.x), height: abs(p.y - o.y)).intersection(bounds)
+        case .moving:   NSCursor.closedHand.set(); selection = SelectionGeometry.moved(rect: selectionAtDragStart, by: CGSize(width: p.x - o.x, height: p.y - o.y), inside: bounds)
+        case let .resizing(h): selection = SelectionGeometry.resized(rect: selectionAtDragStart, handle: h, to: p, inside: bounds)
         }
-        if dragOperation != .creating { layoutToolbar(for: selection) }
+        updateDimMask()
+        if dragOp != .creating { layoutToolbar(for: selection) }
         needsDisplay = true
     }
 
     override func mouseUp(with event: NSEvent) {
         guard mode != .window else { return }
+        let wasCreating = (dragOp == .creating)
         selection = selection.integral.intersection(bounds)
         if selection.width < 6 || selection.height < 6 { selection = .zero }
-        dragOrigin = nil
-        dragOperation = nil
-        needsDisplay = true
+        dragOrigin = nil; dragOp = nil; updateDimMask(); needsDisplay = true
         if selection.width >= 6, selection.height >= 6 {
-            installAnnotationCanvas()
-            layoutToolbar(for: selection)
-            if document.tool == .select { NSCursor.openHand.set() }
+            if mode != .longCapture { installAnnotationCanvas() }
+            let toolbarGlobalFrame = layoutToolbar(for: selection)
+            if wasCreating, AppSettings.shared.snapPointerToConfirm, window != nil, let toolbarGlobalFrame {
+                let target = AnnotationEditorLayout.confirmButtonCenter(in: toolbarGlobalFrame)
+                let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
+                let quartz = CaptureGeometry.quartzPoint(fromAppKit: target, primaryScreenHeight: primaryHeight)
+                CGWarpMouseCursorPosition(quartz)
+                CGAssociateMouseAndMouseCursorPosition(1)
+                NSCursor.arrow.set()
+            } else if document.tool == .select {
+                NSCursor.openHand.set()
+            }
         }
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 {
-            onCancel?()
-            return
-        }
-        if event.keyCode == 36 || event.keyCode == 76 {
-            onConfirm?()
-            return
-        }
-        super.keyDown(with: event)
+        if event.keyCode == 53 { onCancel?() }
+        else if event.keyCode == 36 || event.keyCode == 76 { onConfirm?() }
+        else { super.keyDown(with: event) }
     }
 
     func installToolbar(_ toolbar: NSView) {
-        toolbar.removeFromSuperview()
-        toolbar.frame = .zero
-        toolbar.autoresizingMask = []
+        toolbar.removeFromSuperview(); toolbar.frame = .zero; toolbar.autoresizingMask = []
         addSubview(toolbar, positioned: .above, relativeTo: nil)
-        toolbarHostingView = toolbar
-        toolbar.isHidden = true
+        toolbarHost = toolbar; cachedToolbarSize = nil; toolbar.isHidden = true
     }
 
-    func keepToolbarVisible() {
-        guard let toolbarHostingView else { return }
-        toolbarHostingView.isHidden = false
-    }
+    func keepToolbarVisible() { toolbarHost?.isHidden = false }
 
     func tearDownSubviews() {
-        annotationCanvas?.removeFromSuperview()
-        annotationCanvas = nil
-        toolbarHostingView?.removeFromSuperview()
-        toolbarHostingView = nil
-    }
-
-    private func layoutToolbar(for localRect: CGRect) {
-        guard mode != .window, let toolbarHostingView else { return }
-        let globalRect = CGRect(
-            x: screen.frame.minX + localRect.minX,
-            y: screen.frame.minY + localRect.minY,
-            width: localRect.width,
-            height: localRect.height
-        )
-        let fittingSize = toolbarHostingView.fittingSize
-        let frame = AnnotationEditorLayout.toolbarFrame(
-            visibleFrame: screen.visibleFrame,
-            selectionFrame: globalRect,
-            desiredSize: CGSize(
-                width: ceil(fittingSize.width),
-                height: max(40, ceil(fittingSize.height))
-            )
-        )
-        toolbarHostingView.frame = frame
-            .offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
-            .integral
-        keepToolbarVisible()
+        annotationCanvas?.removeFromSuperview(); annotationCanvas = nil
+        toolbarHost?.removeFromSuperview(); toolbarHost = nil; cachedToolbarSize = nil
     }
 
     func complete(action: RegionSelectionAction, style: AnnotationStyle) {
-        let fixedSelection = selection.integral.intersection(bounds)
-        guard fixedSelection.width >= 6,
-              fixedSelection.height >= 6,
-              let sourceImage = CaptureGeometry.crop(
-                image: self.sourceImage,
-                selection: fixedSelection,
-                canvasSize: bounds.size
-              ) else { return }
-        let image: CGImage
-        switch action {
-        case .longCapture:
-            image = sourceImage
-        case .edit, .defaultExport, .saveAs:
-            image = annotationCanvas?.renderedImage() ?? sourceImage
-        }
-        onResult?(.region(RegionSelectionResult(
-            rect: fixedSelection,
-            image: image,
-            style: style,
-            action: action
-        )))
+        let fixed = selection.integral.intersection(bounds)
+        guard fixed.width >= 6, fixed.height >= 6,
+              let cropped = CaptureGeometry.crop(image: sourceImage, selection: fixed, canvasSize: bounds.size) else { return }
+        let img = action == .longCapture ? cropped : (annotationCanvas?.renderedImage() ?? cropped)
+        onResult?(.region(RegionSelectionResult(rect: fixed, image: img, style: style, action: action)))
+    }
+
+    private var activeSelectionRect: CGRect { mode == .window ? (hoveredWindow?.localFrame ?? .zero) : selection }
+
+    private func updateDimMask() {
+        let path = CGMutablePath(); path.addRect(bounds)
+        let cut = activeSelectionRect; if cut.width > 0, cut.height > 0 { path.addRect(cut) }
+        CATransaction.begin(); CATransaction.setDisableActions(true); dimLayer.path = path; CATransaction.commit()
+    }
+
+    @discardableResult
+    private func layoutToolbar(for localRect: CGRect) -> CGRect? {
+        guard mode != .window, let toolbarHost else { return nil }
+        let desired = cachedToolbarSize ?? {
+            let f = toolbarHost.fittingSize; let s = CGSize(width: ceil(f.width), height: max(40, ceil(f.height)))
+            if s.width > 10 { cachedToolbarSize = s }; return s
+        }()
+        let layout = AnnotationEditorLayout.toolbarLayout(visibleFrame: screen.visibleFrame, selectionFrame: localRect.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY), desiredSize: desired)
+        toolbarState.placement = layout.placement
+        toolbarHost.frame = layout.frame.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY).integral
+        keepToolbarVisible()
+        return layout.frame
     }
 
     private func installAnnotationCanvas() {
-        guard document.elements.isEmpty else {
-            annotationCanvas?.isHidden = false
-            return
-        }
-        let fixedSelection = selection.integral.intersection(bounds)
-        guard fixedSelection.width >= 6,
-              fixedSelection.height >= 6,
-              let image = CaptureGeometry.crop(
-                image: sourceImage,
-                selection: fixedSelection,
-                canvasSize: bounds.size
-              ) else { return }
-
+        guard document.elements.isEmpty else { annotationCanvas?.isHidden = false; return }
+        let fixed = selection.integral.intersection(bounds), canvasFrame = fixed.insetBy(dx: 2, dy: 2)
+        guard fixed.width >= 6, fixed.height >= 6, canvasFrame.width >= 2, canvasFrame.height >= 2,
+              let img = CaptureGeometry.crop(image: sourceImage, selection: fixed, canvasSize: bounds.size) else { return }
         annotationCanvas?.removeFromSuperview()
-        let canvasFrame = fixedSelection.insetBy(dx: 2, dy: 2)
-        guard canvasFrame.width >= 2, canvasFrame.height >= 2 else { return }
-        let canvas = AnnotationCanvasView(image: image, frame: canvasFrame, document: document)
+        let canvas = AnnotationCanvasView(image: img, frame: canvasFrame, document: document)
         canvas.allowsRegionMovement = true
         canvas.onConfirm = { [weak self] in self?.onConfirm?() }
         canvas.onCancel = { [weak self] in self?.onCancel?() }
-        canvas.onInteraction = { [weak self] in
-            self?.keepToolbarVisible()
-        }
-        if let toolbarHostingView {
-            addSubview(canvas, positioned: .below, relativeTo: toolbarHostingView)
-        } else {
-            addSubview(canvas)
-        }
-        annotationCanvas = canvas
-        window?.makeFirstResponder(canvas)
+        canvas.onInteraction = { [weak self] in self?.toolbarState.dismissPopovers(); self?.keepToolbarVisible() }
+        if let toolbarHost { addSubview(canvas, positioned: .below, relativeTo: toolbarHost) } else { addSubview(canvas) }
+        annotationCanvas = canvas; window?.makeFirstResponder(canvas)
     }
 
-    private func drawHint() {
-        let text = mode == .window ? "移动光标并点击窗口 · Esc 取消" : "拖动选择截图区域 · 松开后可调整 · Esc 取消"
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 14, weight: .medium),
-            .foregroundColor: NSColor.white
-        ]
-        let size = text.size(withAttributes: attributes)
-        let rect = CGRect(x: bounds.midX - size.width / 2 - 14, y: bounds.midY - 19, width: size.width + 28, height: 38)
-        NSColor.black.withAlphaComponent(0.72).setFill()
-        NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9).fill()
-        text.draw(at: CGPoint(x: rect.minX + 14, y: rect.midY - size.height / 2), withAttributes: attributes)
+    private func drawCornerBrackets(for r: CGRect) {
+        let len: CGFloat = 19, o: CGFloat = 5.5
+        let l = r.minX - o, ri = r.maxX + o, b = r.minY - o, t = r.maxY + o
+        let path = NSBezierPath(); path.lineWidth = 6; path.lineCapStyle = .square; path.lineJoinStyle = .miter
+        for (p1, p2, p3) in [
+            (CGPoint(x: l + len, y: t), CGPoint(x: l, y: t), CGPoint(x: l, y: t - len)),
+            (CGPoint(x: ri - len, y: t), CGPoint(x: ri, y: t), CGPoint(x: ri, y: t - len)),
+            (CGPoint(x: l, y: b + len), CGPoint(x: l, y: b), CGPoint(x: l + len, y: b)),
+            (CGPoint(x: ri - len, y: b), CGPoint(x: ri, y: b), CGPoint(x: ri, y: b + len))
+        ] { path.move(to: p1); path.line(to: p2); path.line(to: p3) }
+        CaptureAppearance.selectionColor.setStroke(); path.stroke()
     }
 
-    private func drawCornerBrackets(for rect: CGRect) {
-        let length: CGFloat = 19
-        let lineWidth: CGFloat = 6
-        // The selection border is 2 pt wide. Moving the bracket centerline
-        // 5.5 pt outward leaves a 2 pt visual gap between both strokes.
-        let outset: CGFloat = 5.5
-        let left = rect.minX - outset
-        let right = rect.maxX + outset
-        let bottom = rect.minY - outset
-        let top = rect.maxY + outset
-        let path = NSBezierPath()
-        path.lineWidth = lineWidth
-        path.lineCapStyle = .square
-        path.lineJoinStyle = .miter
-        path.move(to: CGPoint(x: left + length, y: top))
-        path.line(to: CGPoint(x: left, y: top))
-        path.line(to: CGPoint(x: left, y: top - length))
-        path.move(to: CGPoint(x: right - length, y: top))
-        path.line(to: CGPoint(x: right, y: top))
-        path.line(to: CGPoint(x: right, y: top - length))
-        path.move(to: CGPoint(x: left, y: bottom + length))
-        path.line(to: CGPoint(x: left, y: bottom))
-        path.line(to: CGPoint(x: left + length, y: bottom))
-        path.move(to: CGPoint(x: right - length, y: bottom))
-        path.line(to: CGPoint(x: right, y: bottom))
-        path.line(to: CGPoint(x: right, y: bottom + length))
-        CaptureAppearance.selectionColor.setStroke()
-        path.stroke()
+    private func selectionHeaderFrame(for r: CGRect) -> CGRect {
+        let w = min(238, max(184, r.width)), h: CGFloat = 34
+        let x = min(max(r.minX, bounds.minX + 2), bounds.maxX - w - 2)
+        let y = r.maxY + 5 + h <= bounds.maxY - 2 ? r.maxY + 5 : max(bounds.minY + 2, r.maxY - h)
+        return CGRect(x: x, y: y, width: w, height: h)
     }
 
-    private func selectionHeaderFrame(for rect: CGRect) -> CGRect {
-        let width = min(238, max(184, rect.width))
-        let height: CGFloat = 34
-        let x = min(max(rect.minX, bounds.minX + 2), bounds.maxX - width - 2)
-        let aboveY = rect.maxY + 5
-        let y = aboveY + height <= bounds.maxY - 2 ? aboveY : max(bounds.minY + 2, rect.maxY - height)
-        return CGRect(x: x, y: y, width: width, height: height)
+    private func shadowControlFrame(for r: CGRect) -> CGRect {
+        let h = selectionHeaderFrame(for: r); return CGRect(x: h.maxX - 88, y: h.minY, width: 88, height: h.height)
     }
 
-    private func shadowControlFrame(for rect: CGRect) -> CGRect {
-        let header = selectionHeaderFrame(for: rect)
-        return CGRect(x: header.maxX - 88, y: header.minY, width: 88, height: header.height)
+    private func drawSelectionHeader(for r: CGRect) {
+        let header = selectionHeaderFrame(for: r)
+        drawBadge("\(Int(r.width)) × \(Int(r.height))", in: header, fill: CaptureAppearance.selectionColor, radius: 6,
+                  attrs: [.font: NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .semibold), .foregroundColor: NSColor.white], centered: false)
+        drawBadge(AppSettings.shared.shadowEnabled ? "✓  阴影" : "○  阴影", in: shadowControlFrame(for: r),
+                  fill: NSColor.black.withAlphaComponent(0.10), radius: 6,
+                  attrs: [.font: NSFont.systemFont(ofSize: 14, weight: .semibold), .foregroundColor: NSColor.white], centered: true)
     }
 
-    private func drawSelectionHeader(for rect: CGRect) {
-        let header = selectionHeaderFrame(for: rect)
-        CaptureAppearance.selectionColor.setFill()
-        NSBezierPath(roundedRect: header, xRadius: 6, yRadius: 6).fill()
-
-        let text = "\(Int(rect.width)) × \(Int(rect.height))"
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .semibold),
-            .foregroundColor: NSColor.white
-        ]
-        let size = text.size(withAttributes: attributes)
-        text.draw(
-            at: CGPoint(x: header.minX + 11, y: header.midY - size.height / 2),
-            withAttributes: attributes
-        )
-
-        let shadowFrame = shadowControlFrame(for: rect)
-        NSColor.black.withAlphaComponent(0.10).setFill()
-        NSBezierPath(roundedRect: shadowFrame, xRadius: 6, yRadius: 6).fill()
-        let shadowText = AppSettings.shared.shadowEnabled ? "✓  阴影" : "○  阴影"
-        let shadowAttributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 14, weight: .semibold),
-            .foregroundColor: NSColor.white
-        ]
-        let shadowSize = shadowText.size(withAttributes: shadowAttributes)
-        shadowText.draw(
-            at: CGPoint(x: shadowFrame.midX - shadowSize.width / 2, y: shadowFrame.midY - shadowSize.height / 2),
-            withAttributes: shadowAttributes
-        )
+    private func drawBadge(_ text: String, in rect: CGRect, fill: NSColor, radius: CGFloat, attrs: [NSAttributedString.Key: Any], centered: Bool) {
+        fill.setFill(); NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+        let size = text.size(withAttributes: attrs)
+        let x = centered ? rect.midX - size.width / 2 : rect.minX + 11
+        text.draw(at: CGPoint(x: x, y: rect.midY - size.height / 2), withAttributes: attrs)
     }
 }

@@ -1,0 +1,18 @@
+{
+  "images": [
+    {
+      "filename": "toolbar_select.png",
+      "idiom": "mac",
+      "scale": "1x"
+    },
+    {
+      "filename": "toolbar_select@2x.png",
+      "idiom": "mac",
+      "scale": "2x"
+    }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}

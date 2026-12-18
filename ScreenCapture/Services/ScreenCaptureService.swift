@@ -1,13 +1,11 @@
 import AppKit
-import CoreMedia
-import CoreVideo
 import CoreGraphics
+import CoreMedia
 import ScreenCaptureKit
 
 struct WindowCandidate {
     let window: SCWindow
-    let globalFrame: CGRect
-    let localFrame: CGRect
+    let globalFrame, localFrame: CGRect
     let title: String
 }
 
@@ -26,42 +24,19 @@ struct ScreenDisplayCandidate: Equatable {
 }
 
 enum ScreenDisplayMatcher {
-    static func selectDisplayID(
-        preferredID: CGDirectDisplayID?,
-        preferredFrame: CGRect,
-        currentScreens: [ScreenDisplayCandidate],
-        availableDisplayIDs: [CGDirectDisplayID]
-    ) -> CGDirectDisplayID? {
+    static func selectDisplayID(preferredID: CGDirectDisplayID?, preferredFrame: CGRect, currentScreens: [ScreenDisplayCandidate], availableDisplayIDs: [CGDirectDisplayID]) -> CGDirectDisplayID? {
         guard !availableDisplayIDs.isEmpty else { return nil }
         let available = Set(availableDisplayIDs)
         if let preferredID, available.contains(preferredID) { return preferredID }
-
-        let matchingScreens = currentScreens.filter { available.contains($0.displayID) }
-        let bestOverlap = matchingScreens.max { left, right in
-            overlapArea(left.frame, preferredFrame) < overlapArea(right.frame, preferredFrame)
-        }
-        if let bestOverlap, overlapArea(bestOverlap.frame, preferredFrame) > 0 {
-            return bestOverlap.displayID
-        }
-        if let currentMainDisplay = matchingScreens.first?.displayID {
-            return currentMainDisplay
-        }
-        return availableDisplayIDs.first
-    }
-
-    private static func overlapArea(_ left: CGRect, _ right: CGRect) -> CGFloat {
-        guard left.isFinite, right.isFinite else { return 0 }
-        let intersection = left.intersection(right)
-        guard !intersection.isNull, !intersection.isEmpty else { return 0 }
-        return intersection.width * intersection.height
+        let matching = currentScreens.filter { available.contains($0.displayID) }
+        if let best = matching.max(by: { $0.frame.overlapArea(preferredFrame) < $1.frame.overlapArea(preferredFrame) }),
+           best.frame.overlapArea(preferredFrame) > 0 { return best.displayID }
+        return matching.first?.displayID ?? availableDisplayIDs.first
     }
 }
 
 enum CaptureServiceError: LocalizedError {
-    case permissionDenied
-    case displayUnavailable
-    case captureFailed
-
+    case permissionDenied, displayUnavailable, captureFailed
     var errorDescription: String? {
         switch self {
         case .permissionDenied: "需要屏幕录制权限才能截图。请在系统设置的隐私与安全性中允许 Screen Capture。"
@@ -69,273 +44,124 @@ enum CaptureServiceError: LocalizedError {
         case .captureFailed: "系统没有返回可用的截图。"
         }
     }
-
-    var needsPermissionRecovery: Bool {
-        if case .permissionDenied = self { return true }
-        return false
-    }
+    var needsPermissionRecovery: Bool { self == .permissionDenied }
 }
 
 @MainActor
 final class ScreenCaptureService {
     func screenUnderPointer() -> NSScreen? {
-        let pointer = NSEvent.mouseLocation
-        return NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main
+        let p = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(p) } ?? NSScreen.main
     }
 
     func captureDisplay(on requestedScreen: NSScreen? = nil, includeWindows: Bool = true) async throws -> DisplaySnapshot {
-        if !ScreenCapturePermission.isGranted {
-            _ = ScreenCapturePermission.request()
-        }
-        guard let preferredScreen = requestedScreen ?? screenUnderPointer() else {
-            throw CaptureServiceError.displayUnavailable
-        }
-        let preferredDisplayID = displayID(for: preferredScreen)
-
+        if !ScreenCapturePermission.isGranted { _ = ScreenCapturePermission.request() }
+        guard let preferred = requestedScreen ?? screenUnderPointer() else { throw CaptureServiceError.displayUnavailable }
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             ScreenCapturePermission.markAccessConfirmed()
-        } catch {
-            if !ScreenCapturePermission.isGranted {
-                throw CaptureServiceError.permissionDenied
-            }
-            throw error
-        }
-        let currentScreens = NSScreen.screens.compactMap { screen -> ScreenDisplayCandidate? in
-            guard let displayID = displayID(for: screen) else { return nil }
-            return ScreenDisplayCandidate(displayID: displayID, frame: screen.frame)
-        }
-        guard let displayID = ScreenDisplayMatcher.selectDisplayID(
-            preferredID: preferredDisplayID,
-            preferredFrame: preferredScreen.frame,
-            currentScreens: currentScreens,
-            availableDisplayIDs: content.displays.map(\.displayID)
-        ),
-        let display = content.displays.first(where: { $0.displayID == displayID }),
-        let screen = NSScreen.screens.first(where: { self.displayID(for: $0) == displayID })
-            ?? NSScreen.screens.max(by: {
-                $0.frame.intersection(preferredScreen.frame).area
-                    < $1.frame.intersection(preferredScreen.frame).area
-            })
-            ?? NSScreen.main else {
+        } catch { throw ScreenCapturePermission.isGranted ? error : CaptureServiceError.permissionDenied }
+
+        let currentScreens = NSScreen.screens.compactMap { s in displayID(for: s).map { ScreenDisplayCandidate(displayID: $0, frame: s.frame) } }
+        guard let targetID = ScreenDisplayMatcher.selectDisplayID(preferredID: displayID(for: preferred), preferredFrame: preferred.frame, currentScreens: currentScreens, availableDisplayIDs: content.displays.map(\.displayID)),
+              let display = content.displays.first(where: { $0.displayID == targetID }),
+              let screen = NSScreen.screens.first(where: { displayID(for: $0) == targetID })
+                ?? NSScreen.screens.max(by: { $0.frame.overlapArea(preferred.frame) < $1.frame.overlapArea(preferred.frame) }) ?? NSScreen.main else {
             throw CaptureServiceError.displayUnavailable
         }
-        let ownBundleID = Bundle.main.bundleIdentifier
-        let ownApplication = content.applications.first { $0.bundleIdentifier == ownBundleID }
-        let filter: SCContentFilter
-        if let ownApplication {
-            filter = SCContentFilter(
-                display: display,
-                excludingApplications: [ownApplication],
-                exceptingWindows: []
-            )
-        } else {
-            let ownWindows = content.windows.filter { $0.owningApplication?.bundleIdentifier == ownBundleID }
-            filter = SCContentFilter(display: display, excludingWindows: ownWindows)
-        }
-        let configuration = SCStreamConfiguration()
-        let scale = nativeScale(for: screen, displayID: displayID)
-        let pixelSize = CaptureGeometry.nativePixelSize(logicalSize: screen.frame.size, scale: scale)
-        configuration.width = Int(pixelSize.width)
-        configuration.height = Int(pixelSize.height)
-        configuration.showsCursor = AppSettings.shared.captureCursor
-        configuration.shouldBeOpaque = false
-        applyHighQualitySettings(to: configuration)
-
-        let image = try await SCScreenshotManager.captureImage(
-            contentFilter: filter,
-            configuration: configuration
-        )
-        let displayBounds = CGDisplayBounds(displayID)
-        let candidates: [WindowCandidate]
-        if includeWindows {
-            candidates = content.windows.compactMap { window in
-                guard window.isOnScreen,
-                      window.windowID != 0,
-                      window.owningApplication?.bundleIdentifier != ownBundleID,
-                      window.frame.width >= 40,
-                      window.frame.height >= 30,
-                      window.frame.intersects(displayBounds) else { return nil }
-                let global = CaptureGeometry.appKitFrame(
-                    for: window.frame,
-                    displayBounds: displayBounds,
-                    screenFrame: screen.frame
-                )
-                return WindowCandidate(
-                    window: window,
-                    globalFrame: global,
-                    localFrame: CaptureGeometry.localFrame(globalFrame: global, on: screen),
-                    title: window.title ?? window.owningApplication?.applicationName ?? "窗口"
-                )
-            }
-        } else {
-            candidates = []
-        }
-        return DisplaySnapshot(
-            screen: screen,
-            display: display,
-            ownApplication: ownApplication,
-            displayBounds: displayBounds,
-            image: image,
-            windows: candidates
-        )
+        let ownID = Bundle.main.bundleIdentifier, ownApp = content.applications.first { $0.bundleIdentifier == ownID }
+        let filter = makeDisplayFilter(display: display, content: content, ownApp: ownApp)
+        let cfg = makeConfig(logicalSize: screen.frame.size, scale: nativeScale(for: screen, displayID: targetID), showsCursor: AppSettings.shared.captureCursor, screen: screen)
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        let bounds = CGDisplayBounds(targetID)
+        let candidates: [WindowCandidate] = includeWindows ? content.windows.compactMap { w in
+            guard w.isOnScreen, w.windowID != 0, w.owningApplication?.bundleIdentifier != ownID,
+                  w.frame.width >= 40, w.frame.height >= 30, w.frame.intersects(bounds) else { return nil }
+            let global = CaptureGeometry.appKitFrame(for: w.frame, displayBounds: bounds, screenFrame: screen.frame)
+            return WindowCandidate(window: w, globalFrame: global, localFrame: CaptureGeometry.localFrame(globalFrame: global, on: screen), title: w.title ?? w.owningApplication?.applicationName ?? "窗口")
+        } : []
+        return DisplaySnapshot(screen: screen, display: display, ownApplication: ownApp, displayBounds: bounds, image: image, windows: candidates)
     }
 
     func captureWindow(_ candidate: WindowCandidate) async throws -> CGImage {
-        let filter = SCContentFilter(desktopIndependentWindow: candidate.window)
-        let configuration = SCStreamConfiguration()
         let screen = NSScreen.screens.first { $0.frame.intersects(candidate.globalFrame) } ?? NSScreen.main
-        let scale = screen.map { nativeScale(for: $0) } ?? 2
-        let pixelSize = CaptureGeometry.nativePixelSize(logicalSize: candidate.window.frame.size, scale: scale)
-        configuration.width = Int(pixelSize.width)
-        configuration.height = Int(pixelSize.height)
-        configuration.showsCursor = AppSettings.shared.captureCursor
-        configuration.shouldBeOpaque = false
-        configuration.ignoreShadowsSingleWindow = false
-        applyHighQualitySettings(to: configuration)
-        return try await SCScreenshotManager.captureImage(
-            contentFilter: filter,
-            configuration: configuration
-        )
+        let cfg = makeConfig(logicalSize: candidate.window.frame.size, scale: screen.map { nativeScale(for: $0) } ?? 2, showsCursor: AppSettings.shared.captureCursor, screen: screen)
+        cfg.ignoreShadowsSingleWindow = false
+        return try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: candidate.window), configuration: cfg)
     }
 
     func captureRegion(snapshot: DisplaySnapshot, selection: CGRect) async throws -> CGImage {
-        let capture = regionCaptureConfiguration(snapshot: snapshot, selection: selection)
-        return try await SCScreenshotManager.captureImage(
-            contentFilter: capture.filter,
-            configuration: capture.configuration
-        )
+        let (filter, cfg) = regionCapture(snapshot: snapshot, selection: selection)
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
     }
 
-    func startRegionCaptureStream(
-        snapshot: DisplaySnapshot,
-        selection: CGRect,
-        onFrame: @escaping RegionCaptureStream.FrameHandler,
-        onError: @escaping RegionCaptureStream.ErrorHandler
-    ) async throws -> RegionCaptureStream {
-        let filter = try await liveRegionFilter(snapshot: snapshot)
-        let capture = regionCaptureConfiguration(snapshot: snapshot, selection: selection, filter: filter)
-        capture.configuration.minimumFrameInterval = LongCapturePipelinePolicy.minimumFrameInterval
-        capture.configuration.queueDepth = LongCapturePipelinePolicy.queueDepth
-        capture.configuration.pixelFormat = kCVPixelFormatType_32BGRA
-        capture.configuration.colorSpaceName = CGColorSpace.sRGB
-        capture.configuration.captureResolution = .best
-        capture.configuration.scalesToFit = false
-        capture.configuration.preservesAspectRatio = true
-        capture.configuration.showsCursor = false
-        let stream = RegionCaptureStream(
-            filter: capture.filter,
-            configuration: capture.configuration,
-            frameHandler: onFrame,
-            errorHandler: onError
-        )
+    func startRegionCaptureStream(snapshot: DisplaySnapshot, selection: CGRect, onFrame: @escaping RegionCaptureStream.FrameHandler, onError: @escaping RegionCaptureStream.ErrorHandler) async throws -> RegionCaptureStream {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first(where: { $0.displayID == snapshot.display.displayID }) else { throw CaptureServiceError.displayUnavailable }
+        let ownApp = content.applications.first { $0.bundleIdentifier == Bundle.main.bundleIdentifier } ?? snapshot.ownApplication
+        let filter = makeDisplayFilter(display: display, content: content, ownApp: ownApp)
+        let (_, cfg) = regionCapture(snapshot: snapshot, selection: selection, filter: filter)
+        cfg.minimumFrameInterval = LongCapturePipelinePolicy.minimumFrameInterval
+        cfg.queueDepth = LongCapturePipelinePolicy.queueDepth
+        cfg.showsCursor = false
+        let stream = RegionCaptureStream(filter: filter, configuration: cfg, frameHandler: onFrame, errorHandler: onError)
         try await stream.start()
+        // Seed Frame 0 immediately so static viewports are captured before the first scroll event arrives.
+        if let initialFrame = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) {
+            await onFrame(initialFrame)
+        }
         return stream
     }
 
-    private func regionCaptureConfiguration(
-        snapshot: DisplaySnapshot,
-        selection: CGRect,
-        filter suppliedFilter: SCContentFilter? = nil
-    ) -> (filter: SCContentFilter, configuration: SCStreamConfiguration) {
-        let filter: SCContentFilter
-        if let suppliedFilter {
-            filter = suppliedFilter
-        } else {
-            let excludedApplications = snapshot.ownApplication.map { [$0] } ?? []
-            filter = SCContentFilter(
-                display: snapshot.display,
-                excludingApplications: excludedApplications,
-                exceptingWindows: []
-            )
-        }
-        let configuration = SCStreamConfiguration()
-        let fixedSelection = selection.integral.intersection(
-            CGRect(origin: .zero, size: snapshot.screen.frame.size)
-        )
-        configuration.sourceRect = CGRect(
-            x: fixedSelection.minX,
-            y: snapshot.screen.frame.height - fixedSelection.maxY,
-            width: fixedSelection.width,
-            height: fixedSelection.height
-        )
-        let scale = nativeScale(for: snapshot.screen, displayID: snapshot.display.displayID)
-        let pixelSize = CaptureGeometry.nativePixelSize(logicalSize: fixedSelection.size, scale: scale)
-        configuration.width = Int(pixelSize.width)
-        configuration.height = Int(pixelSize.height)
-        configuration.showsCursor = AppSettings.shared.captureCursor
-        configuration.shouldBeOpaque = false
-        applyHighQualitySettings(to: configuration)
-        return (filter, configuration)
+    private func regionCapture(snapshot: DisplaySnapshot, selection: CGRect, filter supplied: SCContentFilter? = nil) -> (SCContentFilter, SCStreamConfiguration) {
+        let filter = supplied ?? SCContentFilter(display: snapshot.display, excludingApplications: snapshot.ownApplication.map { [$0] } ?? [], exceptingWindows: [])
+        let fixed = selection.integral.intersection(CGRect(origin: .zero, size: snapshot.screen.frame.size))
+        let cfg = makeConfig(logicalSize: fixed.size, scale: nativeScale(for: snapshot.screen, displayID: snapshot.display.displayID), showsCursor: AppSettings.shared.captureCursor, screen: snapshot.screen)
+        cfg.sourceRect = CGRect(x: fixed.minX, y: snapshot.screen.frame.height - fixed.maxY, width: fixed.width, height: fixed.height)
+        return (filter, cfg)
     }
 
-    private func applyHighQualitySettings(to configuration: SCStreamConfiguration) {
-        configuration.captureResolution = .best
-        configuration.scalesToFit = false
-        configuration.preservesAspectRatio = true
-        configuration.pixelFormat = kCVPixelFormatType_32BGRA
-        configuration.colorSpaceName = CGColorSpace.sRGB
+    private func makeDisplayFilter(display: SCDisplay, content: SCShareableContent, ownApp: SCRunningApplication?) -> SCContentFilter {
+        if let ownApp { return SCContentFilter(display: display, excludingApplications: [ownApp], exceptingWindows: []) }
+        return SCContentFilter(display: display, excludingWindows: content.windows.filter { $0.owningApplication?.bundleIdentifier == Bundle.main.bundleIdentifier })
     }
 
-    private func liveRegionFilter(snapshot: DisplaySnapshot) async throws -> SCContentFilter {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first(where: { $0.displayID == snapshot.display.displayID }) else {
-            throw CaptureServiceError.displayUnavailable
-        }
-        let ownBundleID = Bundle.main.bundleIdentifier
-        if let ownApplication = content.applications.first(where: { $0.bundleIdentifier == ownBundleID }) {
-            return SCContentFilter(
-                display: display,
-                excludingApplications: [ownApplication],
-                exceptingWindows: []
-            )
-        }
+    nonisolated static func preferredColorSpaceName(supportsDisplayP3: Bool, forceSRGB: Bool) -> CFString {
+        (!forceSRGB && supportsDisplayP3) ? CGColorSpace.displayP3 : CGColorSpace.sRGB
+    }
 
-        let ownWindows = content.windows.filter { $0.owningApplication?.bundleIdentifier == ownBundleID }
-        if !ownWindows.isEmpty {
-            return SCContentFilter(display: display, excludingWindows: ownWindows)
-        }
-        if let ownApplication = snapshot.ownApplication {
-            return SCContentFilter(
-                display: display,
-                excludingApplications: [ownApplication],
-                exceptingWindows: []
-            )
-        }
-        throw CaptureServiceError.captureFailed
+    private func makeConfig(logicalSize: CGSize, scale: CGFloat, showsCursor: Bool, screen: NSScreen?) -> SCStreamConfiguration {
+        let cfg = SCStreamConfiguration(), px = CaptureGeometry.nativePixelSize(logicalSize: logicalSize, scale: scale)
+        cfg.width = Int(px.width); cfg.height = Int(px.height); cfg.showsCursor = showsCursor
+        cfg.shouldBeOpaque = false; cfg.captureResolution = .best; cfg.scalesToFit = false
+        cfg.preservesAspectRatio = true; cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.colorSpaceName = Self.preferredColorSpaceName(
+            supportsDisplayP3: screen?.colorSpace?.cgColorSpace?.isWideGamutRGB ?? false,
+            forceSRGB: AppSettings.shared.forceSRGBExport
+        )
+        return cfg
     }
 
     private func nativeScale(for screen: NSScreen, displayID: CGDirectDisplayID? = nil) -> CGFloat {
-        let resolvedDisplayID = displayID
-            ?? self.displayID(for: screen)
-        if let resolvedDisplayID,
-           let mode = CGDisplayCopyDisplayMode(resolvedDisplayID),
-           mode.width > 0 {
+        if let id = displayID ?? self.displayID(for: screen), let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 {
             return CGFloat(mode.pixelWidth) / CGFloat(mode.width)
         }
         return max(1, screen.backingScaleFactor)
     }
 
     private func displayID(for screen: NSScreen) -> CGDirectDisplayID? {
-        let value = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
-        if let number = value as? NSNumber, number.uint32Value != 0 {
-            return number.uint32Value
-        }
-        if let displayID = value as? CGDirectDisplayID, displayID != 0 {
-            return displayID
-        }
+        let raw = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
+        if let n = raw as? NSNumber, n.uint32Value != 0 { return n.uint32Value }
+        if let id = raw as? CGDirectDisplayID, id != 0 { return id }
         return nil
     }
 }
 
 private extension CGRect {
-    var area: CGFloat {
-        guard isFinite, !isNull, !isEmpty else { return 0 }
-        return width * height
-    }
-
-    var isFinite: Bool {
-        origin.x.isFinite && origin.y.isFinite && width.isFinite && height.isFinite
+    func overlapArea(_ other: CGRect) -> CGFloat {
+        guard origin.x.isFinite, origin.y.isFinite, width.isFinite, height.isFinite,
+              other.origin.x.isFinite, other.origin.y.isFinite, other.width.isFinite, other.height.isFinite else { return 0 }
+        let i = intersection(other); return (i.isNull || i.isEmpty) ? 0 : i.width * i.height
     }
 }

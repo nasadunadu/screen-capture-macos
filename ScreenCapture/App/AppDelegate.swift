@@ -12,25 +12,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ProcessInfo.processInfo.disableAutomaticTermination("Global capture shortcut listener")
         NSWindow.allowsAutomaticWindowTabbing = false
         NSApp.setActivationPolicy(.regular)
-        applyApplicationIcon()
-        let manager = HotKeyManager()
-        hotKeys = manager
-
-        Self.observeShortcuts(settings: .shared) { [weak self] in self?.registerShortcuts() }
-            .store(in: &cancellables)
-
-        NotificationCenter.default.publisher(for: .shortcutRecordingDidStart)
-            .sink { [weak self] _ in
-                self?.isRecordingShortcut = true
-                self?.hotKeys?.unregister(ids: self?.captureShortcutIDs ?? 1...7)
-            }
-            .store(in: &cancellables)
-        NotificationCenter.default.publisher(for: .shortcutRecordingDidEnd)
-            .sink { [weak self] _ in
-                self?.isRecordingShortcut = false
-                self?.registerShortcuts()
-            }
-            .store(in: &cancellables)
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"), let icon = NSImage(contentsOf: url) {
+            NSApp.applicationIconImage = icon
+        }
+        hotKeys = HotKeyManager()
+        Self.observeShortcuts(settings: .shared) { [weak self] in self?.registerShortcuts() }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .shortcutRecordingDidStart).sink { [weak self] _ in
+            self?.isRecordingShortcut = true
+            self?.hotKeys?.unregister(ids: self?.captureShortcutIDs ?? 1...7)
+        }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .shortcutRecordingDidEnd).sink { [weak self] _ in
+            self?.isRecordingShortcut = false
+            self?.registerShortcuts()
+        }.store(in: &cancellables)
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -38,45 +32,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     static func observeShortcuts(settings: AppSettings, onChange: @escaping () -> Void) -> AnyCancellable {
-        let primary = Publishers.CombineLatest4(
-            settings.$normalShortcut, settings.$longCaptureShortcut,
-            settings.$windowShortcut, settings.$fullScreenShortcut
-        )
-        let secondary = Publishers.CombineLatest3(
-            settings.$previousAreaShortcut, settings.$presetAreaShortcut,
-            settings.$delayedFullScreenShortcut
-        )
-        return primary.combineLatest(secondary)
-            // @Published emits in willSet. Re-read settings only after the setter finishes.
-            .receive(on: DispatchQueue.main)
-            .sink { _ in onChange() }
-    }
-
-    private func applyApplicationIcon() {
-        guard let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
-              let icon = NSImage(contentsOf: iconURL) else { return }
-        NSApp.applicationIconImage = icon
+        let primary = Publishers.CombineLatest4(settings.$normalShortcut, settings.$longCaptureShortcut, settings.$windowShortcut, settings.$fullScreenShortcut)
+        let secondary = Publishers.CombineLatest3(settings.$previousAreaShortcut, settings.$presetAreaShortcut, settings.$delayedFullScreenShortcut)
+        return primary.combineLatest(secondary).receive(on: DispatchQueue.main).sink { _ in onChange() }
     }
 
     private func registerShortcuts() {
         guard !isRecordingShortcut else { return }
         hotKeys?.unregister(ids: captureShortcutIDs)
-        let settings = AppSettings.shared
-        var failures: [String] = []
-        if !register(id: 1, shortcut: settings.normalShortcut, mode: .region) { failures.append(CaptureMode.region.title) }
-        if !register(id: 2, shortcut: settings.longCaptureShortcut, mode: .longCapture) { failures.append(CaptureMode.longCapture.title) }
-        if !register(id: 3, shortcut: settings.windowShortcut, mode: .window) { failures.append(CaptureMode.window.title) }
-        if !register(id: 4, shortcut: settings.fullScreenShortcut, mode: .fullScreen) { failures.append(CaptureMode.fullScreen.title) }
-        if !register(id: 5, shortcut: settings.previousAreaShortcut, mode: .previousArea) { failures.append(CaptureMode.previousArea.title) }
-        if !register(id: 6, shortcut: settings.presetAreaShortcut, mode: .presetArea) { failures.append(CaptureMode.presetArea.title) }
-        if !register(id: 7, shortcut: settings.delayedFullScreenShortcut, mode: .delayedFullScreen) { failures.append(CaptureMode.delayedFullScreen.title) }
-        settings.setShortcutRegistrationFailures(failures)
-    }
-
-    private func register(id: UInt32, shortcut: KeyboardShortcutDefinition?, mode: CaptureMode) -> Bool {
-        guard let shortcut else { return true }
-        return hotKeys?.register(id: id, keyCode: shortcut.key.keyCode, modifiers: shortcut.modifiers) {
-            CaptureCoordinator.shared.begin(mode)
-        } ?? false
+        let s = AppSettings.shared
+        let bindings: [(UInt32, KeyboardShortcutDefinition?, CaptureMode)] = [
+            (1, s.normalShortcut, .region), (2, s.longCaptureShortcut, .longCapture),
+            (3, s.windowShortcut, .window), (4, s.fullScreenShortcut, .fullScreen),
+            (5, s.previousAreaShortcut, .previousArea), (6, s.presetAreaShortcut, .presetArea),
+            (7, s.delayedFullScreenShortcut, .delayedFullScreen)
+        ]
+        let failures = bindings.compactMap { id, shortcut, mode -> String? in
+            guard let shortcut else { return nil }
+            let ok = hotKeys?.register(id: id, keyCode: shortcut.key.keyCode, modifiers: shortcut.modifiers) {
+                CaptureCoordinator.shared.begin(mode)
+            } ?? false
+            return ok ? nil : mode.title
+        }
+        s.setShortcutRegistrationFailures(failures)
     }
 }
