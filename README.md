@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.5.0-macos-arm64.dmg"><strong>⬇️ Download DMG (v0.5.0 · Apple Silicon)</strong></a>
+  <a href="https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.0-macos-arm64.dmg"><strong>⬇️ Download DMG (v0.6.0 · Apple Silicon)</strong></a>
   &nbsp;·&nbsp;
   <a href="#install"><strong>🍺 Install via Homebrew</strong></a>
   &nbsp;·&nbsp;
@@ -31,7 +31,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/hero-showcase-en.svg" width="100%" alt="Screen Capture v0.5.0 — Region Annotation &amp; Sticky-Aware Scrolling Long Capture">
+  <img src="docs/images/hero-showcase-en.svg" width="100%" alt="Screen Capture v0.6.0 — Region Annotation, Privacy Redaction &amp; 60fps Scrolling Long Capture">
 </p>
 
 > 💡 **If Screen Capture saves you from bloated screenshot subscriptions or scrolling-stitch failures, please click ⭐ Star at the top-right to help more Mac users discover it!**
@@ -48,11 +48,11 @@ Many macOS screenshot utilities start simple and gradually turn into bloated sub
 
 ### How It Compares
 
-| Dimension | **Screen Capture (`v0.5.0`)** | macOS Built-in (`Cmd+Shift+4`) | Freemium Tools (`iShot / Xnip`) | Commercial Tools (`CleanShot X / Shottr`) |
+| Dimension | **Screen Capture (`v0.6.0`)** | macOS Built-in (`Cmd+Shift+4`) | Freemium Tools (`iShot / Xnip`) | Commercial Tools (`CleanShot X / Shottr`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Price & License** | **100% Free & Open Source (`Apache-2.0`)** | Free (System Built-in) | Closed-source Freemium / VIP Paywalls | Paid License (\$12–\$29+) / Closed-source |
-| **Scrolling Long Capture** | **Yes — Sticky Header/Footer Auto-Trim + `1:1` Pixel Refine** | ❌ Not supported | ⚠️ Often stalls or duplicates sticky footers / watermarked | ✅ Supported |
-| **Inline Vector Toolbar** | **Compact `31×31pt` AI-Era Glassmorphic Vector Strip** | Separate slow Markup preview window | Heavy multi-row legacy toolbar | Modern floating toolbar |
+| **Scrolling Long Capture** | **Yes — 60fps Subpixel Zero-Ghosting + Retina Live Preview** | ❌ Not supported | ⚠️ Often stalls or duplicates sticky footers / watermarked | ✅ Supported |
+| **Inline Annotation & Redaction** | **Flat-Icon Glass Strip + Pixelate/Blur/Solid Redaction** | Separate slow Markup preview window | Heavy multi-row legacy toolbar | Modern floating toolbar |
 | **`WindowServer` 120Hz Stability** | **Process-level `SCContentFilter` + Deferred Panel Retire** | Native | Legacy window filters prone to macOS 26/27 layer crashes | Varies |
 | **Privacy & Network Boundary** | **Zero Network Access · 100% Local RAM** | Local | Often bundles analytics / cloud login | Optional cloud upload |
 | **Apple Notarization** | **Developer ID Signed & Stapled** | System | App Store / Direct | Direct |
@@ -70,21 +70,22 @@ brew install --cask screencapture
 
 ### Option 2: Direct DMG Download
 
-1. Download **[ScreenCapture-0.5.0-macos-arm64.dmg](https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.5.0-macos-arm64.dmg)** (or the fallback `.zip` from [GitHub Releases](https://github.com/nasadunadu/screen-capture-macos/releases/latest)).
+1. Download **[ScreenCapture-0.6.0-macos-arm64.dmg](https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.0-macos-arm64.dmg)** (or the fallback `.zip` from [GitHub Releases](https://github.com/nasadunadu/screen-capture-macos/releases/latest)).
 2. Open the DMG and drag **ScreenCapture** into **Applications**.
 3. Launch **ScreenCapture** — it is signed with an Apple Developer ID and notarized by Apple, so Gatekeeper opens it cleanly without terminal workarounds.
 
 ---
 
-## Key Highlights in `v0.5.0`
+## Key Highlights in `v0.6.0`
 
-- **WindowServer Crash Hardening (macOS 26/27)**: Replaces per-window `SCContentFilter` arrays with process-level `excludingApplications` and retires `NSPanel` overlays safely across 120Hz display passes (`EditorPanel.retire`), preventing `CARenderUpdateValidateRestrictedLayerHosts` crashes.
-- **Sticky-Aware Scrolling Long Capture Engine**:
-  - Decouples fixed header/footer overlap search from unmasked score gates so sticky navigation bars or chat input boxes never stall scrolling capture.
-  - Combines horizontal and vertical gradient energy to detect stationary bottom bars and dynamically trims newly detected footers from the stitched tail (`trimOutputTail`).
-  - Adds `1:1` native-pixel vertical alignment refinement (`±3px`) and 2-step lookahead during fast scrolling.
-- **Compact AI-Era Precision Vector Toolbar**: Custom `Canvas`-rendered `17×17pt` vector glyphs inside `31×31pt` hit targets, `1.5pt` intra-group spacing, hairline dividers, `.ultraThinMaterial` glassmorphic capsule, and an indigo primary confirm button.
-- **Strict Local-Only Architecture**: No WebViews, no accounts, no analytics, no cloud uploads, and zero third-party runtime dependencies.
+- **60fps Subpixel Zero-Ghosting Long Capture Engine (`ScrollStitcher`)**:
+  - Upgrades live scrolling capture to 60 fps with consistent BGRA/color-space normalization across Frame 0 and stream frames.
+  - Evaluates 5-phase subpixel shifts (`-0.5` to `+0.5`) at 1:1 native resolution with gradient-weighted foreground scoring, peak-uniqueness checks, and clean interior seam selection (`chooseCleanInteriorSeam`) to eliminate text-stroke cuts, floating-button artifacts, and sticky-footer drift.
+- **Retina-Sharp Live Rolling Side Preview (`LongCapturePreviewBuilder`)**:
+  - Anchors horizontal preview width to the container's physical Retina pixels (`1.15x` native pass-through) and slices tall output into GPU-safe `2,048 px` tiles, rendering only the rolling visible window with zero blurriness regardless of scroll length.
+- **Privacy Redaction Engine & Flat Toolbar Icons (`RedactionRenderer`)**:
+  - Full-resolution Display P3 / sRGB privacy redaction supporting **Pixelate**, **Blur**, **Solid Black**, and **Solid White** in both **Rectangle** and **Brush** modes, paired with crisp flat `@1x`/`@2x` toolbar icon assets.
+- **Strict Local-Only Architecture & 141 Automated Tests**: No WebViews, no accounts, no analytics, no cloud uploads, and zero third-party runtime dependencies — verified by 141 deterministic unit and real-world stress tests.
 
 <p align="center">
   <img src="docs/images/settings.png" width="820" alt="Native Screen Capture settings with editable shortcuts">
@@ -123,7 +124,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-Run the full validation suite (property-list lint, 86 deterministic unit tests, static analysis, `arm64` Release build, and DMG/ZIP packaging smoke test):
+Run the full validation suite (property-list lint, 141 deterministic unit tests, static analysis, `arm64` Release build, and DMG/ZIP packaging smoke test):
 
 ```sh
 ./scripts/ci.sh
@@ -139,7 +140,7 @@ Run the full validation suite (property-list lint, 86 deterministic unit tests, 
 - `ScreenCapture/LongCapture` — Stream collection, sticky-edge overlap matching, and `1:1` pixel stitching
 - `ScreenCapture/Services` — Export pipeline, permission recovery, and global Carbon/AppKit hotkeys
 - `ScreenCapture/Settings` — Local `UserDefaults` preferences and shortcut recorder
-- `ScreenCaptureTests` — 86 deterministic unit and regression tests
+- `ScreenCaptureTests` — 141 deterministic unit and regression tests
 - `Casks/screencapture.rb` — Official Homebrew Cask formula
 
 ## Contributing &amp; License

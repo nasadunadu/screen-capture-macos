@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0]
+
+### Added
+
+- Added the local privacy redaction engine (`RedactionRenderer`) supporting **Pixelate**, **Blur**, **Solid Black**, and **Solid White** modes across both **Rectangle** and **Brush** shapes while preserving Display P3 / sRGB color spaces and adjustable strength/brush width presets.
+- Added flat, crisp high-DPI toolbar icon assets (`ToolbarIcons` `@1x`/`@2x`) and refined floating toolbar styling across light glass chrome.
+- Added `LongCapturePreviewBuilder` for Retina-sharp live rolling side previews with horizontal width anchored to the preview container (`1.15x` native pass-through), GPU-safe `2,048 px` tile slicing, and bounded visible-window caching so preview sharpness never degrades as scroll height grows.
+- Added opt-in scroll diagnostics (`LongCaptureForensics`, disabled by default) and expanded deterministic unit and real-world stress test coverage to 141 tests.
+
+### Changed
+
+- Upgraded scrolling capture stream ingestion to 60 fps (`RegionCaptureStream.framesPerSecond = 60`) with consistent BGRA / target color-space frame normalization (`normalizedFrameImage`) so Frame 0 and live stream frames never drift in color space.
+
+### Fixed
+
+- Rebuilt scrolling alignment (`ScrollStitcher`) with 1:1 native-pixel subpixel phase scanning (`-0.5` to `+0.5`), gradient-weighted foreground residual scoring, peak-uniqueness validation, and clean interior seam selection (`chooseCleanInteriorSeam`) to eliminate subpixel ghosting, mid-line text seam cuts, floating-action-button artifacts, and sticky-footer drift.
+- Fixed live side preview blurriness during long captures by replacing whole-strip downscaling with tiled Retina rendering (`LongCaptureControlView` + `LongCapturePreviewBuilder`).
+
 ## [0.5.0] - 2026-10-31
 
 ### Changed

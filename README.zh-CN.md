@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.5.0-macos-arm64.dmg"><strong>⬇️ 立即下载 DMG 安装包 (v0.5.0 · Apple Silicon)</strong></a>
+  <a href="https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.0-macos-arm64.dmg"><strong>⬇️ 立即下载 DMG 安装包 (v0.6.0 · Apple Silicon)</strong></a>
   &nbsp;·&nbsp;
   <a href="#安装方式"><strong>🍺 Homebrew 一键安装</strong></a>
   &nbsp;·&nbsp;
@@ -31,7 +31,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/hero-showcase.svg" width="100%" alt="Screen Capture v0.5.0 — 精准标尺选区标注与防卡死滚动长截图">
+  <img src="docs/images/hero-showcase.svg" width="100%" alt="Screen Capture v0.6.0 — 隐私打码标注、60fps 亚像素零重影长图与 Retina 高清预览">
 </p>
 
 > 💡 **如果这款纯粹、无套路的开源截图工具帮到了你，请点击右上角 ⭐ Star 支持项目，让更多饱受付费墙与长截图卡死困扰的 Mac 用户看到它！**
@@ -48,11 +48,11 @@ Mac 上的第三方截图软件大多走上了同一个怪圈：早期靠免费�
 
 ### 与主流 Mac 截图工具横向对比
 
-| 核心维度 | **Screen Capture (`v0.5.0`)** | macOS 系统自带 (`Cmd+Shift+4`) | 免费增值工具 (`iShot / Xnip`) | 商业付费工具 (`CleanShot X / Shottr`) |
+| 核心维度 | **Screen Capture (`v0.6.0`)** | macOS 系统自带 (`Cmd+Shift+4`) | 免费增值工具 (`iShot / Xnip`) | 商业付费工具 (`CleanShot X / Shottr`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **费用与开源协议** | **100% 免费开源 (`Apache-2.0`)** | 免费（系统内置） | 闭源内购 / 会员弹窗 / 长图水印 | 付费买断或订阅（\$12–\$29+）/ 闭源 |
-| **滚动长截图能力** | **原生支持 · 吸顶/吸底自动去重 + `1:1` 像素精修** | ❌ 不支持 | ⚠️ 吸底栏易重复残留 / 滚屏中段易卡死 | ✅ 支持 |
-| **标注工具条审美** | **紧凑型 `31×31pt` AI 矢量毛玻璃胶囊** | 需先点缩略图进独立窗口，链路慢 | 传统宽大复古图标栏 | 现代悬浮工具栏 |
+| **滚动长截图能力** | **60fps 亚像素零重影拼接 + Retina 实时分片预览** | ❌ 不支持 | ⚠️ 吸底栏易重复残留 / 滚屏中段易卡死 | ✅ 支持 |
+| **标注与隐私打码** | **全新扁平图标工具条 + 马赛克/模糊/涂黑/涂白双形态打码** | 需先点缩略图进独立窗口，链路慢 | 传统宽大复古图标栏 | 现代悬浮工具栏 |
 | **macOS 26/27 `WindowServer` 稳定性** | **进程级 `SCContentFilter` + 跨帧安全析构** | 系统原生 | 旧版按窗口过滤易触发 120Hz 图层崩溃黑屏 | 视版本而定 |
 | **隐私与联网边界** | **零网络权限 · 100% 本机内存处理** | 本机处理 | 常含统计 SDK 或云端账户体系 | 含云端上传服务 |
 | **Apple 官方公证** | **Developer ID 签名 + Apple 公证盖章** | 系统内置 | App Store / 官网分发 | 官网分发 |
@@ -70,23 +70,22 @@ brew install --cask screencapture
 
 ### 方式二：直接下载已公证 DMG 安装包
 
-1. 点击下载 **[ScreenCapture-0.5.0-macos-arm64.dmg](https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.5.0-macos-arm64.dmg)**（也可在 [GitHub Releases](https://github.com/nasadunadu/screen-capture-macos/releases/latest) 下载备用 `.zip`）。
+1. 点击下载 **[ScreenCapture-0.6.0-macos-arm64.dmg](https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.0-macos-arm64.dmg)**（也可在 [GitHub Releases](https://github.com/nasadunadu/screen-capture-macos/releases/latest) 下载备用 `.zip`）。
 2. 双击打开 DMG，将 **ScreenCapture** 拖入 **Applications（应用程序）** 文件夹。
 3. 直接双击启动——安装包已通过 Apple 官方 Developer ID 签名与公证（Notarized），macOS Gatekeeper 直接放行，无需任何终端绕过命令。
 
 ---
 
-## `v0.5.0` 四大工程级升级亮点
+## `v0.6.0` 四大工程级升级亮点
 
-- **系统级稳定性加固（根治 macOS 26/27 `WindowServer` 闪退黑屏隐患）**：
-  将 `ScreenCaptureKit` 窗口排除策略从逐窗口数组 `excludingWindows` 升级为进程级 `excludingApplications: [ownApplication]`，并引入 `EditorPanel.retire` 跨 120Hz 渲染周期安全退役机制，彻底阻断窗口销毁瞬间触发的 `CARenderUpdateValidateRestrictedLayerHosts` 异常。
-- **滚动长截图防卡死与吸底去重引擎**：
-  - 解耦固定顶/底栏遮罩搜索对普通匹配得分的前置门限，解决长网页滚动中段“卡死不动”问题；
-  - 融合水平与垂直双维梯度能量识别静止底栏，滚动中途一旦检出固定底栏即通过 `trimOutputTail` 从已拼接尾部精确裁除，彻底消除重复底栏条带；
-  - 新增 `1:1` 原生像素级垂直微调（`±3px`）与快速滚动两步前瞻（2-step lookahead）。
-- **紧凑型 AI 时代精细矢量工具条**：
-  基于 SwiftUI `Canvas` 原生绘制 `17×17pt` 精细矢量图标，`31×31pt` 紧凑按钮热区、`1.5pt` 组内间距、`1px` 极细渐变分隔线与靛蓝渐变主确认键。
-- **纯粹本地优先架构**：无 WebView、无账号体系、无遥测统计、无任何第三方运行时依赖。
+- **60fps 亚像素零重影长图拼接引擎重构（`ScrollStitcher`）**：
+  - 将滚动采集流提升至 60fps，并统一首帧与流帧的 BGRA / 色彩空间归一化（`normalizedFrameImage`），杜绝跨帧色彩漂移；
+  - 引入 1:1 原生像素 5 相位亚像素扫描（`-0.5` ~ `+0.5`）、梯度加权前景残差评分、峰值唯一性校验与纯净内部接缝选点（`chooseCleanInteriorSeam`），根治文本腰斩、亚像素重影、悬浮按钮残留与吸底栏漂移。
+- **Retina 原生高清右侧滚动实时预览（`LongCapturePreviewBuilder`）**：
+  - 锚定右侧预览容器物理像素宽度（`1.15x` 原生直通不劣化重采样），将超长图按 GPU 安全的 `2,048 px` 切片缓存并仅渲染底部滚动可视窗口，无论滚多长预览始终保持 Retina 级锐利。
+- **隐私打码涂抹引擎与全新扁平图标工具条（`RedactionRenderer`）**：
+  - 新增马赛克、高斯模糊、涂黑、涂白四种效果与框选/涂抹双形态打码，完整保留 Display P3 / sRGB 色彩空间与可调强度/画笔档位；搭配全新高分扁平图标工具条。
+- **纯粹本地优先架构与 141 项自动化验证**：无 WebView、无账号体系、无遥测统计、无第三方运行时依赖，全量通过 141 项单元测试与真实滚动压测。
 
 <p align="center">
   <img src="docs/images/settings.png" width="820" alt="原生设置页面与可编辑快捷键">
@@ -125,7 +124,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-执行完整本地质量门禁（配置文件校验、86 项确定性单元测试、Xcode 静态分析、`arm64` Release 构建与 DMG/ZIP 打包冒烟测试）：
+执行完整本地质量门禁（配置文件校验、141 项确定性单元测试、Xcode 静态分析、`arm64` Release 构建与 DMG/ZIP 打包冒烟测试）：
 
 ```sh
 ./scripts/ci.sh
