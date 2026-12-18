@@ -65,19 +65,23 @@ private final class ForensicsRecorder {
 
 private actor LiveStitchWorker {
     private var accumulator = IncrementalStitchAccumulator()
-    private var thumbCache: [ObjectIdentifier: NSImage] = [:]
+    private var previewBuilder = LongCapturePreviewBuilder()
     private var lastAcceptedSequence: UInt64 = 0
     private var consecutiveFailures = 0
     private let forensics = ForensicsRecorder()
 
     struct UIUpdate: Sendable {
-        let previewSegments: [NSImage]?
+        let previewSegments: [LongCapturePreviewSegment]?
         let frameCount: Int
         let status: String
         let errorMessage: String?
     }
 
-    func processNextStep(from buffer: FrameIngressBuffer, forcePreview: Bool) -> UIUpdate? {
+    func processNextStep(
+        from buffer: FrameIngressBuffer,
+        previewViewport: LongCapturePreviewViewport?,
+        forcePreview: Bool
+    ) -> UIUpdate? {
         let batch = buffer.peekEntries(maxCount: 4)
         guard !batch.entries.isEmpty else { return nil }
 
@@ -90,7 +94,7 @@ private actor LiveStitchWorker {
                 lastAcceptedSequence = firstEntry.sequence
                 consecutiveFailures = 0
                 return UIUpdate(
-                    previewSegments: buildPreviewSegments(),
+                    previewSegments: previewViewport.map { buildPreviewSegments(viewport: $0) },
                     frameCount: accumulator.frameCount,
                     status: "高清首帧已就绪，请在选区内向下滚动",
                     errorMessage: nil
@@ -205,7 +209,11 @@ private actor LiveStitchWorker {
                 let statusText = (remaining == 0 && !batch.didCompact)
                     ? "已拼接 \(accumulator.frameCount) 帧，继续滚动或完成"
                     : "正在高速跟随滚动，已拼接 \(accumulator.frameCount) 帧"
-                let previews = (forcePreview || remaining == 0) ? buildPreviewSegments() : nil
+                let previews: [LongCapturePreviewSegment]? = if let previewViewport, (forcePreview || remaining == 0) {
+                    buildPreviewSegments(viewport: previewViewport)
+                } else {
+                    nil
+                }
                 return UIUpdate(
                     previewSegments: previews,
                     frameCount: accumulator.frameCount,
@@ -226,8 +234,8 @@ private actor LiveStitchWorker {
         }
     }
 
-    func flushPreview() -> [NSImage] {
-        buildPreviewSegments()
+    func flushPreview(viewport: LongCapturePreviewViewport) -> [LongCapturePreviewSegment] {
+        buildPreviewSegments(viewport: viewport)
     }
 
     func hasContent() -> Bool {
@@ -240,69 +248,19 @@ private actor LiveStitchWorker {
 
     func reset() {
         accumulator.reset()
-        thumbCache.removeAll()
+        previewBuilder.reset()
         lastAcceptedSequence = 0
         consecutiveFailures = 0
         forensics.reset()
     }
 
-    private func buildPreviewSegments() -> [NSImage] {
-        let strips = accumulator.strips
-        var activeKeys = Set<ObjectIdentifier>()
-        activeKeys.reserveCapacity(strips.count)
-        var out: [NSImage] = []
-        out.reserveCapacity(strips.count)
-
-        for strip in strips {
-            if strip.startY == 0, strip.height == strip.image.height {
-                let key = ObjectIdentifier(strip.image)
-                activeKeys.insert(key)
-                if let cached = thumbCache[key] {
-                    out.append(cached)
-                } else {
-                    let thumb = Self.makePreviewThumbnail(image: strip.image, startY: 0, height: strip.height)
-                    thumbCache[key] = thumb
-                    out.append(thumb)
-                }
-            } else {
-                out.append(Self.makePreviewThumbnail(image: strip.image, startY: strip.startY, height: strip.height))
-            }
-        }
-        if thumbCache.count > activeKeys.count + 8 {
-            thumbCache = thumbCache.filter { activeKeys.contains($0.key) }
-        }
-        return out
-    }
-
-    private static func makePreviewThumbnail(image: CGImage, startY: Int, height: Int) -> NSImage {
-        let slice: CGImage
-        if startY == 0, height == image.height {
-            slice = image
-        } else if let cropped = image.cropping(to: CGRect(x: 0, y: startY, width: image.width, height: height)) {
-            slice = cropped
-        } else {
-            slice = image
-        }
-        let maxW = 320
-        guard slice.width > maxW else { return NSImage(cgImage: slice, size: .zero) }
-        let h = max(1, Int((CGFloat(slice.height) * CGFloat(maxW) / CGFloat(slice.width)).rounded()))
-        guard let ctx = CGContext(
-            data: nil, width: maxW, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-            space: slice.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return NSImage(cgImage: slice, size: .zero)
-        }
-        ctx.interpolationQuality = .low
-        ctx.draw(slice, in: CGRect(x: 0, y: 0, width: maxW, height: h))
-        return NSImage(cgImage: ctx.makeImage() ?? slice, size: .zero)
+    private func buildPreviewSegments(viewport: LongCapturePreviewViewport) -> [LongCapturePreviewSegment] {
+        previewBuilder.buildSegments(from: accumulator.strips, viewport: viewport)
     }
 }
 
 @MainActor
 final class LongCaptureSession: ObservableObject {
-    @Published private(set) var previewSegments: [NSImage] = []
-    @Published private(set) var previewRevision = 0
     @Published private(set) var frameCount = 0
     @Published private(set) var status = "正在初始化连续采集…"
     @Published private(set) var errorMessage: String?
@@ -316,6 +274,8 @@ final class LongCaptureSession: ObservableObject {
     private var startupTask, workerTask, generationTask: Task<Void, Never>?
     private var guidePanels: [EditorPanel] = []
     private var previewPanel, actionPanel: EditorPanel?
+    private var previewView: LongCapturePreviewView?
+    private var previewViewport: LongCapturePreviewViewport?
     private var isRunning = false, isFinishing = false, isClosed = false
     var onFinish: (() -> Void)?
 
@@ -417,7 +377,7 @@ final class LongCaptureSession: ObservableObject {
         guard workerTask == nil else { return }
         let buffer = ingressBuffer
         let worker = stitchWorker
-        let wantsPreview = previewPanel != nil
+        let previewViewport = self.previewViewport
 
         workerTask = Task.detached(priority: .userInitiated) { [weak self] in
             var lastPreviewPublish = 0.0
@@ -425,14 +385,13 @@ final class LongCaptureSession: ObservableObject {
 
             while !Task.isCancelled {
                 if buffer.isEmpty {
-                    if needsDeferredPreviewFlush, wantsPreview {
-                        let previews = await worker.flushPreview()
+                    if needsDeferredPreviewFlush, let previewViewport {
+                        let previews = await worker.flushPreview(viewport: previewViewport)
                         needsDeferredPreviewFlush = false
                         lastPreviewPublish = CACurrentMediaTime()
                         await MainActor.run { [weak self] in
                             guard let self, !self.isClosed else { return }
-                            self.previewSegments = previews
-                            self.previewRevision &+= 1
+                            self.previewView?.update(segments: previews)
                         }
                     }
                     let hasMore = await buffer.waitForFrames()
@@ -441,15 +400,19 @@ final class LongCaptureSession: ObservableObject {
                 }
 
                 let now = CACurrentMediaTime()
-                let allowPreviewNow = wantsPreview && (now - lastPreviewPublish >= 0.060)
-                guard let update = await worker.processNextStep(from: buffer, forcePreview: allowPreviewNow) else {
+                let allowPreviewNow = previewViewport != nil && (now - lastPreviewPublish >= 0.060)
+                guard let update = await worker.processNextStep(
+                    from: buffer,
+                    previewViewport: previewViewport,
+                    forcePreview: allowPreviewNow
+                ) else {
                     continue
                 }
 
                 if update.previewSegments != nil {
                     lastPreviewPublish = CACurrentMediaTime()
                     needsDeferredPreviewFlush = false
-                } else if wantsPreview, update.frameCount > 0 {
+                } else if previewViewport != nil, update.frameCount > 0 {
                     needsDeferredPreviewFlush = true
                 }
 
@@ -460,8 +423,7 @@ final class LongCaptureSession: ObservableObject {
                     guard let self, !self.isClosed else { return }
                     self.frameCount = update.frameCount
                     if let previews = update.previewSegments {
-                        self.previewSegments = previews
-                        self.previewRevision &+= 1
+                        self.previewView?.update(segments: previews)
                     }
                     if let err = update.errorMessage {
                         self.errorMessage = err
@@ -499,11 +461,36 @@ final class LongCaptureSession: ObservableObject {
             p.orderFrontRegardless()
             return p
         }
-        if let f = LongCaptureLayout.previewFrame(visibleFrame: vis, selectionFrame: context.globalFrame) {
+        if let rawFrame = LongCaptureLayout.previewFrame(visibleFrame: vis, selectionFrame: context.globalFrame) {
+            let isRightSide = rawFrame.minX >= context.globalFrame.maxX
+            let alignedX = isRightSide
+                ? ceil(rawFrame.minX)
+                : max(ceil(vis.minX), floor(rawFrame.minX))
+            let maxWidth = isRightSide
+                ? max(1, floor(vis.maxX - alignedX))
+                : max(1, floor(rawFrame.maxX - alignedX))
+            let alignedY = max(ceil(vis.minY), floor(rawFrame.minY))
+            let maxHeight = max(1, floor(vis.maxY - alignedY))
+            let f = CGRect(
+                x: alignedX,
+                y: alignedY,
+                width: max(1, min(floor(rawFrame.width), maxWidth)),
+                height: max(1, min(floor(rawFrame.height), maxHeight))
+            )
+            let displayScale = max(1, s.backingScaleFactor)
             let p = EditorPanel.makeOverlay(frame: f, ignoresMouseEvents: true)
-            p.contentView = NSHostingView(rootView: LongCapturePreviewView(session: self))
+            let canvas = LongCapturePreviewView(
+                frame: CGRect(origin: .zero, size: f.size),
+                displayScale: displayScale
+            )
+            p.contentView = canvas
             p.orderFrontRegardless()
             previewPanel = p
+            previewView = canvas
+            previewViewport = LongCapturePreviewViewport(
+                logicalSize: f.size,
+                backingScaleFactor: displayScale
+            )
         }
         let bar = EditorPanel.makeOverlay(frame: LongCaptureLayout.actionBarFrame(visibleFrame: vis, selectionFrame: context.globalFrame))
         bar.contentView = NSHostingView(rootView: LongCaptureActionBarView(session: self))
@@ -519,8 +506,9 @@ final class LongCaptureSession: ObservableObject {
         startupTask = nil; workerTask = nil
         EditorPanel.retire(guidePanels); guidePanels.removeAll()
         EditorPanel.retire(previewPanel); previewPanel = nil
+        previewView = nil
+        previewViewport = nil
         EditorPanel.retire(actionPanel); actionPanel = nil
-        previewSegments.removeAll()
         frameCount = 0
         let worker = stitchWorker
         Task { await worker.reset() }

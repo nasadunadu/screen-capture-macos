@@ -1,22 +1,95 @@
+import AppKit
 import SwiftUI
 
-struct LongCapturePreviewView: View {
-    @ObservedObject var session: LongCaptureSession
+final class LongCapturePreviewView: NSView {
+    private var segments: [LongCapturePreviewSegment] = []
+    private let fallbackScale: CGFloat
 
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(session.previewSegments.enumerated()), id: \.offset) { index, image in
-                        Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: .infinity).id(index)
-                    }
+    init(frame: CGRect, displayScale: CGFloat) {
+        self.fallbackScale = max(1, displayScale)
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override var isOpaque: Bool { false }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        layer?.contentsScale = max(1, window?.backingScaleFactor ?? fallbackScale)
+        needsDisplay = true
+    }
+
+    func update(segments: [LongCapturePreviewSegment]) {
+        self.segments = segments
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let scale = max(1, window?.backingScaleFactor ?? fallbackScale)
+        render(into: ctx, dirtyRect: dirtyRect, scale: scale)
+    }
+
+    func render(into ctx: CGContext, dirtyRect: CGRect, scale: CGFloat) {
+        ctx.clear(dirtyRect)
+
+        guard !segments.isEmpty, bounds.width > 0, bounds.height > 0 else { return }
+
+        let viewW = bounds.width
+        let viewH = bounds.height
+        let effectiveScale = max(1, scale)
+
+        let rawHeights: [CGFloat] = segments.map { segment in
+            guard segment.image.width > 0 else { return 0 }
+            return viewW * CGFloat(segment.image.height) / CGFloat(segment.image.width)
+        }
+        let totalHeight = rawHeights.reduce(0, +)
+        guard totalHeight > 0 else { return }
+
+        ctx.saveGState()
+        ctx.clip(to: bounds)
+        ctx.interpolationQuality = .high
+
+        if totalHeight <= viewH {
+            var cursorFromTop: CGFloat = 0
+            for (segment, rawHeight) in zip(segments, rawHeights) {
+                guard rawHeight > 0 else { continue }
+                let nextCursor = cursorFromTop + rawHeight
+                let snappedTop = ((viewH - cursorFromTop) * effectiveScale).rounded() / effectiveScale
+                let snappedBottom = ((viewH - nextCursor) * effectiveScale).rounded() / effectiveScale
+                let drawHeight = max(1 / effectiveScale, snappedTop - snappedBottom)
+                let rect = CGRect(x: 0, y: snappedBottom, width: viewW, height: drawHeight)
+                if rect.intersects(dirtyRect) {
+                    ctx.draw(segment.image, in: rect)
+                }
+                cursorFromTop = nextCursor
+            }
+        } else {
+            var cursorFromBottom: CGFloat = 0
+            for idx in stride(from: segments.count - 1, through: 0, by: -1) {
+                let rawHeight = rawHeights[idx]
+                guard rawHeight > 0 else { continue }
+                let nextCursor = cursorFromBottom + rawHeight
+                let snappedBottom = (cursorFromBottom * effectiveScale).rounded() / effectiveScale
+                let snappedTop = (nextCursor * effectiveScale).rounded() / effectiveScale
+                let drawHeight = max(1 / effectiveScale, snappedTop - snappedBottom)
+                let rect = CGRect(x: 0, y: snappedBottom, width: viewW, height: drawHeight)
+                if rect.intersects(dirtyRect) {
+                    ctx.draw(segments[idx].image, in: rect)
+                }
+                cursorFromBottom = nextCursor
+                if cursorFromBottom >= viewH {
+                    break
                 }
             }
-            .scrollContentBackground(.hidden).background(.clear)
-            .onChange(of: session.previewRevision) {
-                if !session.previewSegments.isEmpty { proxy.scrollTo(session.previewSegments.count - 1, anchor: .bottom) }
-            }
         }
+
+        ctx.restoreGState()
     }
 }
 
