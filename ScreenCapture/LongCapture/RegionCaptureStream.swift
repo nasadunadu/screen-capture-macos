@@ -153,10 +153,15 @@ final class RegionCaptureStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
     private let filter: SCContentFilter
     private let configuration: SCStreamConfiguration
+    private let targetColorSpace: CGColorSpace
     private let delivery: BoundedFrameDelivery
     private let errorHandler: ErrorHandler
     private let frameQueue = DispatchQueue(label: "com.nasa.ScreenCapture.long-capture.frames", qos: .userInteractive)
-    private lazy var fallbackContext = CIContext(options: [.cacheIntermediates: false])
+    private lazy var fallbackContext = CIContext(options: [
+        .cacheIntermediates: false,
+        .workingColorSpace: targetColorSpace,
+        .outputColorSpace: targetColorSpace
+    ])
     private let stateLock = NSLock()
     private var stream: SCStream?
     private var lastSignature: FrameSignature?
@@ -169,6 +174,9 @@ final class RegionCaptureStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
     ) {
         self.filter = filter
         self.configuration = configuration
+        self.targetColorSpace = CGColorSpace(name: configuration.colorSpaceName)
+            ?? CGColorSpace(name: CGColorSpace.sRGB)
+            ?? CGColorSpaceCreateDeviceRGB()
         self.delivery = BoundedFrameDelivery(handler: frameHandler)
         self.errorHandler = errorHandler
         super.init()
@@ -235,10 +243,37 @@ final class RegionCaptureStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private func makeCGImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
         var out: CGImage?
         if VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &out) == noErr, let out {
-            return out
+            return Self.normalizedFrameImage(out, targetColorSpace: targetColorSpace)
         }
         let ci = CIImage(cvPixelBuffer: pixelBuffer)
-        return fallbackContext.createCGImage(ci, from: ci.extent)
+        guard let fallback = fallbackContext.createCGImage(ci, from: ci.extent) else { return nil }
+        return Self.normalizedFrameImage(fallback, targetColorSpace: targetColorSpace)
+    }
+
+    /// Normalizes pixel layout (32BGRA premultipliedFirst little-endian) and color space ONLY when a frame
+    /// diverges from `targetColorSpace`, guaranteeing Frame 0 and SCStream frames remain color-consistent
+    /// without double-blitting frames that already match.
+    static func normalizedFrameImage(_ image: CGImage, targetColorSpace: CGColorSpace) -> CGImage {
+        let expectedBitmap = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let sameColorSpace = image.colorSpace?.name == targetColorSpace.name || image.colorSpace == targetColorSpace
+        let sameLayout = image.bitsPerComponent == 8 && image.bitsPerPixel == 32 && image.bitmapInfo.rawValue == expectedBitmap
+        if sameColorSpace && sameLayout {
+            return image
+        }
+        guard let ctx = CGContext(
+            data: nil,
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: 8,
+            bytesPerRow: image.width * 4,
+            space: targetColorSpace,
+            bitmapInfo: expectedBitmap
+        ) else {
+            return image
+        }
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return ctx.makeImage() ?? image
     }
 
     /// High-sensitivity 16x16 luma grid sampling 128 distinct horizontal scanlines (8 rows x 2 cols per cell)

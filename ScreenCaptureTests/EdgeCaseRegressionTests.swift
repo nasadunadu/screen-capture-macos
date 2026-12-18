@@ -118,4 +118,86 @@ final class EdgeCaseRegressionTests: XCTestCase {
         )
         XCTAssertEqual(recovered.height, 280)
     }
+
+    func testStickyFooterTrackerPreservesTrimAcrossShortFastOverlapWithoutTruncation() {
+        var tracker = StickyFooterTracker(releaseConfirmFrames: 2)
+        let t1 = tracker.nextTransition(detectedTrim: 80, overlap: 500)
+        XCTAssertEqual(t1.tailTrimDelta, 80)
+        tracker.recordTailTrimmed(t1.tailTrimDelta, baseTrim: t1.previousTrim)
+        XCTAssertEqual(tracker.activeTrim, 80)
+
+        // When next fast frame has overlap (64) smaller than activeTrim (80), activeTrim must not truncate down to 63.
+        let t2 = tracker.nextTransition(detectedTrim: 0, overlap: 64)
+        XCTAssertEqual(t2.previousTrim, 80)
+        XCTAssertEqual(t2.nextTrim, 80)
+        XCTAssertEqual(tracker.activeTrim, 80)
+    }
+
+    func testAccumulatorTailTrackingEliminatesFooterDriftOnOv150Then300() throws {
+        // Synthetic document with uniquely encoded body rows + fixed 220px footer bar on a 1000px viewport.
+        let width = 320, frameH = 1000, footerH = 220
+        let fullBody = makeUniqueStripedImage(width: width, height: 2600)
+        func frameWithFooter(bodyOffset: Int) -> CGImage {
+            let bodyH = frameH - footerH
+            let bodyCrop = fullBody.cropping(to: CGRect(x: 0, y: bodyOffset, width: width, height: bodyH))!
+            let ctx = CGContext(
+                data: nil, width: width, height: frameH, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.draw(bodyCrop, in: CGRect(x: 0, y: footerH, width: width, height: bodyH))
+            ctx.setFillColor(red: 0.94, green: 0.94, blue: 0.95, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: footerH))
+            ctx.setFillColor(red: 0.25, green: 0.25, blue: 0.30, alpha: 1)
+            ctx.fill(CGRect(x: 24, y: 80, width: width - 48, height: 6))
+            return ctx.makeImage()!
+        }
+
+        // Frame 0 at y=0, Frame 1 at y=850 (ov=150 < T=220), Frame 2 at y=1550 (delta=700, ov=300 >= T=220).
+        let f0 = PreparedStitchFrame(frameWithFooter(bodyOffset: 0))
+        let f1 = PreparedStitchFrame(frameWithFooter(bodyOffset: 850))
+        let f2 = PreparedStitchFrame(frameWithFooter(bodyOffset: 1550))
+
+        var acc = IncrementalStitchAccumulator()
+        try acc.appendFirst(f0)
+        try acc.appendNext(
+            f1,
+            alignment: FrameAlignment(overlap: 150, scrollDelta: 850, trailingTrim: footerH, leadingTrim: 0, confidence: 1, source: .pixelFallback),
+            allowInteriorRewind: false,
+            requireCleanSeam: false
+        )
+        // Frame 1 can only trim `min(footerH, ov - 1) = 149` from its own tail (`tailEndRowInPrev = 851`).
+        XCTAssertEqual(acc.tailEndRowInPrev, 851)
+
+        try acc.appendNext(
+            f2,
+            alignment: FrameAlignment(overlap: 300, scrollDelta: 700, trailingTrim: footerH, leadingTrim: 0, confidence: 1, source: .pixelFallback),
+            allowInteriorRewind: false,
+            requireCleanSeam: false
+        )
+        // Exact body height written so far: 0 ..< (1550 + 780) = 2330px with zero 70px footer drift duplication!
+        let stitched = try acc.render()
+        XCTAssertEqual(stitched.height, 2330)
+        XCTAssertEqual(acc.tailEndRowInPrev, frameH - footerH)
+    }
+
+    private func makeUniqueStripedImage(width: Int, height: Int) -> CGImage {
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            let r = UInt8(truncatingIfNeeded: (y * 29 + 17) & 0xFF)
+            let g = UInt8(truncatingIfNeeded: (y * 53 + 91) & 0xFF)
+            let b = UInt8(truncatingIfNeeded: (y * 71 + 43) & 0xFF)
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                bytes[i] = r; bytes[i + 1] = g; bytes[i + 2] = b; bytes[i + 3] = 255
+            }
+        }
+        let provider = CGDataProvider(data: Data(bytes) as CFData)!
+        return CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )!
+    }
 }

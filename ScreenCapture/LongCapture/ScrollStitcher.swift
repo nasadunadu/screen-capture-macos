@@ -83,17 +83,21 @@ struct StickyFooterTracker: Equatable, Sendable {
     }
 
     mutating func nextTransition(detectedTrim: Int, overlap: Int) -> Transition {
-        let maxTrim = max(0, overlap - 1)
-        let clampedDetected = min(max(0, detectedTrim), maxTrim)
-        let prevTrim = min(activeTrim, maxTrim)
+        let prevTrim = activeTrim
+        let rawDetected = max(0, detectedTrim)
 
-        if clampedDetected > prevTrim {
+        if rawDetected > prevTrim {
+            let maxGrowTrim = max(0, overlap - 1)
+            let grownTrim = min(rawDetected, maxGrowTrim)
+            guard grownTrim > prevTrim else {
+                return Transition(tailTrimDelta: 0, previousTrim: prevTrim, nextTrim: prevTrim)
+            }
             lowerStreak = 0
             pendingLowerTrim = 0
-            return Transition(tailTrimDelta: clampedDetected - prevTrim, previousTrim: prevTrim, nextTrim: clampedDetected)
-        } else if clampedDetected < prevTrim {
+            return Transition(tailTrimDelta: grownTrim - prevTrim, previousTrim: prevTrim, nextTrim: grownTrim)
+        } else if rawDetected < prevTrim {
             lowerStreak += 1
-            pendingLowerTrim = lowerStreak == 1 ? clampedDetected : max(pendingLowerTrim, clampedDetected)
+            pendingLowerTrim = lowerStreak == 1 ? rawDetected : max(pendingLowerTrim, rawDetected)
             if lowerStreak >= releaseConfirmFrames {
                 let target = min(pendingLowerTrim, prevTrim)
                 lowerStreak = 0
@@ -117,6 +121,42 @@ struct StickyFooterTracker: Equatable, Sendable {
         activeTrim = 0
         lowerStreak = 0
         pendingLowerTrim = 0
+    }
+}
+
+struct StitchDiagnostics: Sendable, Codable {
+    struct CandidateSummary: Sendable, Codable {
+        let overlap: Int
+        let leadPx: Int
+        let trailPx: Int
+        let coarseScore: Double
+        let fgScore: Double
+        let trimmedMaxFg: Double
+        let fullScore: Double
+        let combinedScore: Double
+        let rankScore: Double
+        let fgCount: Int
+        let phase: Double
+        let source: String
+        let hasSticky: Bool
+    }
+
+    let decision: String
+    let anchorCount: Int
+    let chosenOverlap: Int?
+    let scrollDelta: Int?
+    let confidence: Float
+    let peakRatio: Double
+    let psr: Double
+    var seamY: Int?
+    let candidates: [CandidateSummary]
+}
+
+enum LongCaptureForensics {
+    static let defaultsKey = "LongCaptureForensics"
+
+    static var isEnabled: Bool {
+        UserDefaults.standard.bool(forKey: defaultsKey)
     }
 }
 
@@ -257,8 +297,11 @@ struct IncrementalStitchAccumulator: Sendable {
     private(set) var previousPrepared: PreparedStitchFrame?
     private(set) var outputHeight = 0
     private(set) var frameCount = 0
+    private(set) var tailEndRowInPrev = 0
+    private(set) var lastSeamY = 0
     private var footerTracker = StickyFooterTracker()
 
+    var currentTailTrim: Int { footerTracker.activeTrim }
     var isEmpty: Bool { strips.isEmpty }
 
     mutating func reset() {
@@ -266,6 +309,8 @@ struct IncrementalStitchAccumulator: Sendable {
         previousPrepared = nil
         outputHeight = 0
         frameCount = 0
+        tailEndRowInPrev = 0
+        lastSeamY = 0
         footerTracker.reset()
     }
 
@@ -276,13 +321,16 @@ struct IncrementalStitchAccumulator: Sendable {
         outputHeight = h
         previousPrepared = prepared
         frameCount = 1
+        tailEndRowInPrev = h
+        lastSeamY = 0
         footerTracker.reset()
     }
 
     mutating func appendNext(
         _ prepared: PreparedStitchFrame,
         alignment: FrameAlignment,
-        allowInteriorRewind: Bool = true
+        allowInteriorRewind: Bool = true,
+        requireCleanSeam: Bool = true
     ) throws {
         guard let prev = previousPrepared, !strips.isEmpty else {
             try appendFirst(prepared)
@@ -296,25 +344,35 @@ struct IncrementalStitchAccumulator: Sendable {
         guard ov >= 0, ov <= frameH else { throw StitchError.renderingFailed }
         guard ov < frameH else { return }
 
-        var candidateTracker = footerTracker
-        let transition = candidateTracker.nextTransition(detectedTrim: alignment.trailingTrim, overlap: ov)
-        let prevFooterTrim = transition.previousTrim
-        let maxAvailTrim = availableTailTrim()
-
-        let requiredFooterTrim: Int
-        let nextFooterTrim: Int
-        if transition.tailTrimDelta > 0 {
-            let actual = min(transition.tailTrimDelta, maxAvailTrim)
-            candidateTracker.recordTailTrimmed(actual, baseTrim: prevFooterTrim)
-            requiredFooterTrim = actual
-            nextFooterTrim = candidateTracker.activeTrim
-        } else {
-            requiredFooterTrim = 0
-            nextFooterTrim = transition.nextTrim
+        let scrollDelta = frameH - ov
+        let prevEndRow = tailEndRowInPrev > 0 ? tailEndRowInPrev : prev.image.height
+        let prevActualTrim = max(0, prev.image.height - prevEndRow)
+        let rawBaseSeamY = prevEndRow - scrollDelta
+        if requireCleanSeam, prevActualTrim > 0, rawBaseSeamY <= 0 {
+            throw StitchError.insufficientOverlap(frame: frameCount + 1)
         }
 
-        let baseSeamY = max(0, min(frameH, ov - prevFooterTrim))
-        let endY = max(1, min(frameH, frameH - min(nextFooterTrim, ov)))
+        var candidateTracker = footerTracker
+        let transition = candidateTracker.nextTransition(detectedTrim: alignment.trailingTrim, overlap: ov)
+        let maxAvailTrim = availableTailTrim()
+
+        let baseSeamY = max(0, min(frameH, rawBaseSeamY))
+        let endY = max(1, min(frameH, frameH - min(transition.nextTrim, ov)))
+        let nextActualTrim = frameH - endY
+        let residualFooterDelta = max(0, nextActualTrim - prevActualTrim)
+        let desiredTailTrim = max(transition.tailTrimDelta, residualFooterDelta)
+
+        let requiredFooterTrim: Int
+        if desiredTailTrim > 0 {
+            let actual = min(desiredTailTrim, maxAvailTrim)
+            if transition.tailTrimDelta > 0 {
+                candidateTracker.recordTailTrimmed(min(transition.tailTrimDelta, actual), baseTrim: transition.previousTrim)
+            }
+            requiredFooterTrim = actual
+        } else {
+            requiredFooterTrim = 0
+        }
+
         let minRewind = max(requiredFooterTrim, max(0, baseSeamY - endY + 1))
 
         let protectedCanvasTop = max(alignment.leadingTrim + 8, min(frameH / 3, 240))
@@ -328,14 +386,20 @@ struct IncrementalStitchAccumulator: Sendable {
 
         let startY: Int
         if allowInteriorRewind, maxSeamY > minSeamY {
-            startY = ScrollStitcher.chooseOptimalInteriorSeam(
+            if let cleanY = ScrollStitcher.chooseCleanInteriorSeam(
                 previous: prev,
                 next: prepared,
                 overlap: ov,
                 leadingTrim: alignment.leadingTrim,
                 minSeamY: minSeamY,
                 maxSeamY: maxSeamY
-            )
+            ) {
+                startY = cleanY
+            } else if requireCleanSeam {
+                throw StitchError.insufficientOverlap(frame: frameCount + 1)
+            } else {
+                startY = maxSeamY
+            }
         } else {
             startY = maxSeamY
         }
@@ -359,6 +423,8 @@ struct IncrementalStitchAccumulator: Sendable {
         footerTracker = candidateTracker
         previousPrepared = prepared
         frameCount += 1
+        tailEndRowInPrev = endY
+        lastSeamY = actualStartY
         compactImmutablePrefixIfNeeded(frameHeight: frameH)
     }
 
@@ -478,17 +544,43 @@ enum ScrollStitcher {
     }
 
     static func alignmentOutcome(previous: PreparedStitchFrame, next: PreparedStitchFrame) -> AlignmentOutcome {
+        alignmentOutcomeInternal(previous: previous, next: next, collectDiagnostics: false).outcome
+    }
+
+    static func alignmentOutcomeWithDiagnostics(
+        previous: PreparedStitchFrame,
+        next: PreparedStitchFrame
+    ) -> (outcome: AlignmentOutcome, diagnostics: StitchDiagnostics?) {
+        alignmentOutcomeInternal(previous: previous, next: next, collectDiagnostics: LongCaptureForensics.isEnabled)
+    }
+
+    private static func alignmentOutcomeInternal(
+        previous: PreparedStitchFrame,
+        next: PreparedStitchFrame,
+        collectDiagnostics: Bool
+    ) -> (outcome: AlignmentOutcome, diagnostics: StitchDiagnostics?) {
+        func rejected(_ decision: String, anchors: Int = 0, cands: [StitchDiagnostics.CandidateSummary] = [], peakRatio: Double = 0, psr: Double = 0) -> (AlignmentOutcome, StitchDiagnostics?) {
+            guard collectDiagnostics else { return (.noOverlap, nil) }
+            return (.noOverlap, StitchDiagnostics(
+                decision: decision, anchorCount: anchors, chosenOverlap: nil, scrollDelta: nil,
+                confidence: 0, peakRatio: peakRatio, psr: psr, seamY: nil, candidates: cands
+            ))
+        }
+
         guard previous.image.width == next.image.width, previous.image.height == next.image.height,
-              previous.image.width > 0, previous.image.height > 0 else { return .noOverlap }
+              previous.image.width > 0, previous.image.height > 0 else { return rejected("mismatched") }
         let pS = previous.sample, nS = next.sample
         let frameH = previous.image.height, frameW = previous.image.width
 
-        if previous.signature.distance(to: next.signature) < 0.00045,
-           previous.signature.maxCellDelta(to: next.signature) < 4,
-           frameDiff(pS, nS) < 0.00055 {
-            return .stationary
+        if previous.signature.distance(to: next.signature) < 0.00030,
+           previous.signature.maxCellDelta(to: next.signature) < 3,
+           frameDiff(pS, nS) < 0.00035 {
+            return (.stationary, collectDiagnostics ? StitchDiagnostics(
+                decision: "stationary", anchorCount: 0, chosenOverlap: frameH, scrollDelta: 0,
+                confidence: 1, peakRatio: 0, psr: 0, seamY: nil, candidates: []
+            ) : nil)
         }
-        guard pS.detailScore >= 0.00035, nS.detailScore >= 0.00035 else { return .noOverlap }
+        guard pS.detailScore >= 0.00035, nS.detailScore >= 0.00035 else { return rejected("lowDetail") }
 
         // 1. Detect sticky sidebars & right overlay scrollbar so only scrolling columns drive alignment.
         let xRange = activeColumnRange(previous: pS, next: nS, frameWidth: frameW)
@@ -528,7 +620,7 @@ enum ScrollStitcher {
             guard minOv <= maxOv else { continue }
             let fft = fftBidirectionalCandidates(
                 previous: pS, next: nS, xRange: xRange,
-                leading: l, trailing: t, minOverlap: minOv, maxOverlap: maxOv, topK: 8
+                leading: l, trailing: t, minOverlap: minOv, maxOverlap: maxOv, topK: 12
             )
             let leadPx = scaledTrim(l, sampleHeight: h, frameHeight: frameH)
             let trailPx = scaledTrim(t, sampleHeight: h, frameHeight: frameH)
@@ -560,7 +652,6 @@ enum ScrollStitcher {
                 scored.append((ov, s))
             }
             for c in fft.downwardOverlaps { eval(c - 1); eval(c); eval(c + 1) }
-            // Probe micro-scrolls near maxOv (handles 2px–45px 60fps continuous smooth scrolling)
             for d in 1...min(12, h - minOv) { eval(h - d) }
             scored.sort { $0.score < $1.score }
             if let best = scored.first, best.score >= 0.13 {
@@ -570,16 +661,29 @@ enum ScrollStitcher {
                 scored.sort { $0.score < $1.score }
             }
 
-            var picked = 0
-            for item in scored {
+            func appendCandidate(_ item: (ov: Int, score: Double)) {
                 let ovPx = min(frameH - 1, max(1, Int((Double(item.ov) * Double(frameH) / Double(h)).rounded())))
-                if candidates.contains(where: { abs($0.overlap - ovPx) <= 6 && $0.leadPx == leadPx && $0.trailPx == trailPx }) { continue }
+                if candidates.contains(where: { abs($0.overlap - ovPx) <= 6 && $0.leadPx == leadPx && $0.trailPx == trailPx }) { return }
                 candidates.append(Candidate(
                     overlap: ovPx, leadPx: leadPx, trailPx: trailPx,
                     coarseScore: item.score, hasSticky: l > 0 || t > 0, source: .pixelFallback
                 ))
-                picked += 1
-                if picked >= 5 { break }
+            }
+
+            var picked = 0
+            for item in scored {
+                let before = candidates.count
+                appendCandidate(item)
+                if candidates.count > before { picked += 1 }
+                if picked >= 4 { break }
+            }
+            // Guarantee top large-overlap candidates are not evicted by small periodic borders.
+            var largePicked = 0
+            for item in scored where item.ov >= l + t + max(16, (h - l - t) / 3) && item.score < 0.35 {
+                let before = candidates.count
+                appendCandidate(item)
+                if candidates.count > before { largePicked += 1 }
+                if largePicked >= 2 { break }
             }
         }
 
@@ -595,52 +699,117 @@ enum ScrollStitcher {
             ))
         }
 
-        // 5. Native 1:1 pixel refinement + stationary-overlay-immune foreground verification
-        let searchRadius = max(4, Int(ceil(Double(frameH) / Double(h))) + 2)
-        struct Verified {
+        candidates.sort {
+            ($0.coarseScore + ($0.hasSticky ? 0.005 : 0.0)) < ($1.coarseScore + ($1.hasSticky ? 0.005 : 0.0))
+        }
+        var prunedCandidates: [Candidate] = []
+        prunedCandidates.reserveCapacity(8)
+        for c in candidates {
+            let activeC = c.overlap - c.leadPx - c.trailPx
+            let isLarge = activeC >= max(48, (frameH - c.leadPx - c.trailPx) / 3)
+            if prunedCandidates.count < 5 || (isLarge && prunedCandidates.count < 7 && c.coarseScore < 0.35) {
+                prunedCandidates.append(c)
+            }
+        }
+
+        // 5. Build ONE unified stratified high-gradient anchor set across the frame for apples-to-apples scoring.
+        let globalAnchors = buildUnifiedNativeAnchorRows(sample: nS, frameHeight: frameH, minY: 0, maxY: frameH, targetRows: 72)
+        let searchRadius = min(4, max(3, Int(ceil(Double(frameH) / Double(h))) + 1))
+
+        struct VerifiedCandidate {
             let overlap, leadPx, trailPx: Int
+            let uniformCoarse: Double
             let fgScore, trimmedMaxFg, fullScore, combinedScore: Double
-            let fgCount: Int
+            let fgCount, richRows, verticalBands, verticalSpan, phaseIdx: Int
+            let usedAnchors: [Int]
             let hasSticky: Bool
             let source: FrameAlignment.Source
+            var rankScore: Double = 1.0
+
+            func meetsViabilityGate(frameH: Int) -> Bool {
+                let activeOv = max(1, overlap - leadPx - trailPx)
+                let activeH = max(1, frameH - leadPx - trailPx)
+                let isShortOverlap = activeOv < min(220, activeH / 4)
+                if isShortOverlap {
+                    let minActiveOv = max(24, activeH / 14)
+                    let minSpan = min(20, max(8, activeOv / 4))
+                    let coarseOk = !uniformCoarse.isFinite || uniformCoarse <= 0.22 || (uniformCoarse <= 0.26 && combinedScore < 0.008)
+                    return activeOv >= minActiveOv
+                        && fgCount >= 18
+                        && richRows >= 4
+                        && verticalBands >= 2
+                        && verticalSpan >= minSpan
+                        && coarseOk
+                        && fgScore < 0.036
+                        && trimmedMaxFg < 0.068
+                        && fullScore < 0.022
+                        && combinedScore < 0.030
+                } else if fgCount >= 24 {
+                    return fgScore < 0.055
+                        && trimmedMaxFg < 0.115
+                        && fullScore < 0.036
+                        && combinedScore < 0.048
+                } else if fgCount >= 10 {
+                    return fgScore < 0.032
+                        && trimmedMaxFg < 0.060
+                        && fullScore < 0.015
+                        && combinedScore < 0.024
+                }
+                return false
+            }
         }
-        var bestPlain: Verified?
-        var bestSticky: Verified?
+
+        var verifiedList: [VerifiedCandidate] = []
+        var bestVerifiedComb = Double.greatestFiniteMagnitude
+        var bestVerifiedCoarse = Double.greatestFiniteMagnitude
 
         func verifyCandidate(_ cand: Candidate) {
-            if !cand.hasSticky, let p = bestPlain,
-               p.fgCount >= 80, p.fgScore < 0.015, p.trimmedMaxFg < 0.035, p.fullScore < 0.010 {
+            let activeC = cand.overlap - cand.leadPx - cand.trailPx
+            let activeH = max(1, frameH - cand.leadPx - cand.trailPx)
+            let isLarge = activeC >= activeH / 3
+            if !isLarge,
+               bestVerifiedComb < 0.015,
+               cand.coarseScore > bestVerifiedCoarse * 3.0 + 0.22 {
                 return
             }
             guard let v = refineAndVerifyNative(
                 coarseOverlap: cand.overlap, radius: searchRadius,
-                previous: prevNative, next: nextNative, nextSample: nS,
+                previous: prevNative, next: nextNative, globalAnchors: globalAnchors,
                 xRange: nativeXRange, leadPx: cand.leadPx, trailPx: cand.trailPx
             ) else { return }
-            let verified = Verified(
-                overlap: v.overlap, leadPx: cand.leadPx, trailPx: cand.trailPx,
-                fgScore: v.fgScore, trimmedMaxFg: v.trimmedMaxFg,
-                fullScore: v.fullScore, combinedScore: v.combined,
-                fgCount: v.fgCount, hasSticky: cand.hasSticky, source: cand.source
-            )
-            if cand.hasSticky {
-                if bestSticky == nil || verified.combinedScore < bestSticky!.combinedScore { bestSticky = verified }
+            let leadS = max(0, min(h - 1, (cand.leadPx * h + frameH / 2) / frameH))
+            let trailS = max(0, min(h - 1, (cand.trailPx * h + frameH / 2) / frameH))
+            let ovS = max(leadS + trailS + 1, min(h - 1, (v.overlap * h + frameH / 2) / frameH))
+            let uniCoarse: Double
+            if ovS - leadS - trailS > 0, h - ovS + leadS >= 0 {
+                uniCoarse = coarseBandScore(
+                    previous: pS, next: nS, xRange: xRange,
+                    prevStartY: h - ovS + leadS, nextStartY: leadS, rowCount: ovS - leadS - trailS
+                )
             } else {
-                if bestPlain == nil || verified.combinedScore < bestPlain!.combinedScore { bestPlain = verified }
+                uniCoarse = cand.coarseScore
+            }
+            let verified = VerifiedCandidate(
+                overlap: v.overlap, leadPx: cand.leadPx, trailPx: cand.trailPx,
+                uniformCoarse: uniCoarse, fgScore: v.fgScore, trimmedMaxFg: v.trimmedMaxFg,
+                fullScore: v.fullScore, combinedScore: v.combined,
+                fgCount: v.fgCount, richRows: v.richRows, verticalBands: v.verticalBands, verticalSpan: v.verticalSpan,
+                phaseIdx: v.phaseIdx, usedAnchors: v.usedAnchors,
+                hasSticky: cand.hasSticky, source: cand.source
+            )
+            verifiedList.append(verified)
+            if verified.meetsViabilityGate(frameH: frameH) {
+                if v.combined < bestVerifiedComb { bestVerifiedComb = v.combined }
+                if uniCoarse.isFinite, uniCoarse < bestVerifiedCoarse { bestVerifiedCoarse = uniCoarse }
             }
         }
 
-        for cand in candidates { verifyCandidate(cand) }
+        for cand in prunedCandidates { verifyCandidate(cand) }
 
-        // 6. Restored Apple Vision (VNTranslationalImageRegistrationRequest) multi-band fallback oracle
-        //    Runs ONLY as a rescue when NEITHER `bestPlain` NOR `bestSticky` already passed the native acceptance gate.
-        func meetsPrimaryGate(_ v: Verified?) -> Bool {
-            guard let v else { return false }
-            return v.fgCount >= 24 && v.fgScore < 0.078 && v.trimmedMaxFg < 0.138 && v.fullScore < 0.044 && v.combinedScore < 0.064
-        }
-        let primaryPassed = meetsPrimaryGate(bestPlain) || meetsPrimaryGate(bestSticky)
+        // 6. Apple Vision multi-band fallback oracle ONLY if no verified candidate passes basic viability
+        let hasViableCandidate = verifiedList.contains { $0.meetsViabilityGate(frameH: frameH) }
         let upwardAlreadyProven = bestUpDeltaPx != nil && bestUpScore < 0.048
-        if !primaryPassed, !upwardAlreadyProven {
+        if !hasViableCandidate, !upwardAlreadyProven {
             let hintLead = scaledTrim(stat.leading, sampleHeight: h, frameHeight: frameH)
             let hintTrail = scaledTrim(stat.trailing, sampleHeight: h, frameHeight: frameH)
             for vCand in visionFallbackCandidates(
@@ -655,46 +824,114 @@ enum ScrollStitcher {
             }
         }
 
-        let chosen: Verified?
-        if let plain = bestPlain, plain.fgCount >= 24, plain.fgScore < 0.045, plain.fullScore < 0.025 {
-            chosen = plain
-        } else if let sticky = bestSticky, let plain = bestPlain {
-            chosen = (sticky.combinedScore + 0.012 < plain.combinedScore) ? sticky : plain
+        guard !verifiedList.isEmpty else {
+            return (bestUpDeltaPx != nil && bestUpScore < 0.055)
+                ? (.scrolledUp, collectDiagnostics ? StitchDiagnostics(
+                    decision: "scrolledUp", anchorCount: globalAnchors.count, chosenOverlap: nil, scrollDelta: nil,
+                    confidence: 0, peakRatio: 0, psr: 0, seamY: nil, candidates: []
+                ) : nil)
+                : rejected("noVerifiedCandidates", anchors: globalAnchors.count)
+        }
+
+        let minCoarse = verifiedList.map(\.uniformCoarse).filter(\.isFinite).min() ?? 0
+        for i in verifiedList.indices {
+            let v = verifiedList[i]
+            let activeOv = max(1, v.overlap - v.leadPx - v.trailPx)
+            let activeH = max(1, frameH - v.leadPx - v.trailPx)
+            let activeFrac = Double(activeOv) / Double(activeH)
+            let shortPenalty = activeFrac < 0.35 ? (0.35 - activeFrac) * 0.045 : 0.0
+            let coarsePenalty = v.uniformCoarse.isFinite ? 0.06 * max(0.0, v.uniformCoarse - minCoarse) : 0.04
+            verifiedList[i].rankScore = v.combinedScore + coarsePenalty + shortPenalty
+        }
+
+        let viableCandidates = verifiedList.filter { $0.meetsViabilityGate(frameH: frameH) }
+        let selectionPool = viableCandidates.isEmpty ? verifiedList : viableCandidates
+        let bestPlain = selectionPool.filter { !$0.hasSticky }.min { $0.rankScore < $1.rankScore }
+        let bestSticky = selectionPool.filter { $0.hasSticky }.min { $0.rankScore < $1.rankScore }
+
+        let chosen: VerifiedCandidate?
+        if let sticky = bestSticky, let plain = bestPlain {
+            chosen = (plain.rankScore <= sticky.rankScore + 0.006) ? plain : sticky
         } else {
             chosen = bestPlain ?? bestSticky
         }
 
+        func diagnosticSummaries() -> [StitchDiagnostics.CandidateSummary] {
+            guard collectDiagnostics else { return [] }
+            return verifiedList.prefix(12).map { v in
+                StitchDiagnostics.CandidateSummary(
+                    overlap: v.overlap, leadPx: v.leadPx, trailPx: v.trailPx,
+                    coarseScore: v.uniformCoarse, fgScore: v.fgScore, trimmedMaxFg: v.trimmedMaxFg,
+                    fullScore: v.fullScore, combinedScore: v.combinedScore, rankScore: v.rankScore,
+                    fgCount: v.fgCount, phase: (Double(v.phaseIdx) - 2.0) * 0.25,
+                    source: "\(v.source)", hasSticky: v.hasSticky
+                )
+            }
+        }
+
         guard let best = chosen else {
-            return (bestUpDeltaPx != nil && bestUpScore < 0.055) ? .scrolledUp : .noOverlap
+            return (bestUpDeltaPx != nil && bestUpScore < 0.055)
+                ? (.scrolledUp, nil)
+                : rejected("noChosenCandidate", anchors: globalAnchors.count, cands: diagnosticSummaries())
         }
 
         // 7. Reject upward scroll / rubber-band bounce if upward match is genuine and strictly better than downward
         if bestUpDeltaPx != nil, bestUpScore < 0.055, bestUpScore + 0.005 < best.combinedScore {
-            return .scrolledUp
+            return (.scrolledUp, collectDiagnostics ? StitchDiagnostics(
+                decision: "scrolledUp", anchorCount: globalAnchors.count, chosenOverlap: best.overlap, scrollDelta: nil,
+                confidence: 0, peakRatio: 0, psr: 0, seamY: nil, candidates: diagnosticSummaries()
+            ) : nil)
         }
 
-        // 8. Strict Native Seam Acceptance Gate — ZERO false positives on periodic code/tables, adaptive rescue for truly sparse diagrams.
-        if best.fgCount >= 24 {
-            guard best.fgScore < 0.078,
-                  best.trimmedMaxFg < 0.138,
-                  best.fullScore < 0.044,
-                  best.combinedScore < 0.064 else { return .noOverlap }
-        } else if best.fgCount >= 10 {
-            guard best.fgScore < 0.036,
-                  best.trimmedMaxFg < 0.065,
-                  best.fullScore < 0.016,
-                  best.combinedScore < 0.026,
-                  isSharpNativeLocalMinimum(
-                      overlap: best.overlap, previous: prevNative, next: nextNative,
-                      nextSample: nS, xRange: nativeXRange, leadPx: best.leadPx, trailPx: best.trailPx,
-                      bestCombined: best.combinedScore
-                  ) else { return .noOverlap }
+        // 8. Peak uniqueness / PSR check across local neighborhood + distinct comparable verified candidates
+        let activeOv = max(1, best.overlap - best.leadPx - best.trailPx)
+        let activeH = max(1, frameH - best.leadPx - best.trailPx)
+        let isShortOverlap = activeOv < min(220, activeH / 4)
+
+        let uniqueness = computePeakUniqueness(
+            bestOverlap: best.overlap,
+            bestCombined: best.combinedScore,
+            bestRank: best.rankScore,
+            bestPhaseIdx: best.phaseIdx,
+            bestFgCount: best.fgCount,
+            isShortOverlap: isShortOverlap,
+            leadPx: best.leadPx,
+            trailPx: best.trailPx,
+            anchorRows: best.usedAnchors,
+            otherCandidates: verifiedList.map { ($0.overlap, $0.fgCount, $0.rankScore) },
+            previous: prevNative,
+            next: nextNative,
+            xRange: nativeXRange
+        )
+
+        let viable = best.meetsViabilityGate(frameH: frameH)
+        let passesGate: Bool
+        let rejectReason: String
+        if !viable {
+            passesGate = false
+            rejectReason = "viabilityGate"
+        } else if isShortOverlap {
+            passesGate = uniqueness.ratio >= 1.50 && uniqueness.psr >= 1.6
+            rejectReason = "shortOverlapUniqueness"
+        } else if best.fgCount >= 24 {
+            passesGate = uniqueness.ratio >= 1.30 && uniqueness.psr >= 1.2
+            rejectReason = "normalUniqueness"
         } else {
-            return .noOverlap
+            passesGate = uniqueness.ratio >= 1.80 && uniqueness.psr >= 2.0
+            rejectReason = "sparseUniqueness"
+        }
+
+        guard passesGate else {
+            return rejected(rejectReason, anchors: best.usedAnchors.count, cands: diagnosticSummaries(), peakRatio: uniqueness.ratio, psr: uniqueness.psr)
         }
 
         let scrollDelta = frameH - best.overlap
-        guard scrollDelta > 0 else { return .stationary }
+        guard scrollDelta > 0 else {
+            return (.stationary, collectDiagnostics ? StitchDiagnostics(
+                decision: "stationary", anchorCount: best.usedAnchors.count, chosenOverlap: best.overlap, scrollDelta: 0,
+                confidence: 1, peakRatio: uniqueness.ratio, psr: uniqueness.psr, seamY: nil, candidates: diagnosticSummaries()
+            ) : nil)
+        }
 
         // 9. Exact 1:1 native pixel verification of both sticky header (`leadingTrim`) and sticky footer (`trailingTrim`)
         let hintLead = max(best.leadPx, scaledTrim(stat.leading, sampleHeight: h, frameHeight: frameH))
@@ -707,15 +944,27 @@ enum ScrollStitcher {
             hintTrim: hintTrail, scrollDelta: scrollDelta,
             previous: prevNative, next: nextNative, xRange: nativeXRange
         )
-        let confidence = Float(max(0.0, min(1.0, 1.0 - best.combinedScore * 2.4)))
-        return .aligned(FrameAlignment(
+
+        let fitConf = max(0.0, min(1.0, 1.0 - best.combinedScore * 2.2))
+        let ratioMargin = min(1.0, max(0.0, (uniqueness.ratio - 1.25) / 0.85))
+        let psrMargin = min(1.0, max(0.0, (uniqueness.psr - 1.4) / 4.2))
+        let uniqConf = 0.45 + 0.55 * min(1.0, 0.65 * ratioMargin + 0.35 * psrMargin)
+        let confidence = Float(max(0.0, min(1.0, fitConf * uniqConf)))
+
+        let aligned = FrameAlignment(
             overlap: best.overlap,
             scrollDelta: scrollDelta,
             trailingTrim: verifiedTrail,
             leadingTrim: verifiedLead,
             confidence: confidence,
             source: best.source
-        ))
+        )
+        let diag = collectDiagnostics ? StitchDiagnostics(
+            decision: "aligned", anchorCount: best.usedAnchors.count, chosenOverlap: best.overlap,
+            scrollDelta: scrollDelta, confidence: confidence, peakRatio: uniqueness.ratio, psr: uniqueness.psr,
+            seamY: nil, candidates: diagnosticSummaries()
+        ) : nil
+        return (.aligned(aligned), diag)
     }
 
     static func fixedEdgeAwareOverlap(previous: GrayFrame, next: GrayFrame) -> (rows: Int, score: Double)? {
@@ -771,7 +1020,7 @@ enum ScrollStitcher {
             guard let align = alignment(previous: prev, next: next) else {
                 throw StitchError.insufficientOverlap(frame: i + 1)
             }
-            try accumulator.appendNext(next, alignment: align, allowInteriorRewind: true)
+            try accumulator.appendNext(next, alignment: align, allowInteriorRewind: true, requireCleanSeam: true)
             prev = next
         }
         return try accumulator.render()
@@ -804,7 +1053,7 @@ enum ScrollStitcher {
                 confidence: 1,
                 source: .pixelFallback
             )
-            try accumulator.appendNext(PreparedStitchFrame(frames[i]), alignment: align, allowInteriorRewind: true)
+            try accumulator.appendNext(PreparedStitchFrame(frames[i]), alignment: align, allowInteriorRewind: true, requireCleanSeam: false)
         }
         return try accumulator.render()
     }
@@ -865,7 +1114,7 @@ enum ScrollStitcher {
 
     /// Picks the cleanest interior seam row `startY` in `next` (`minSeamY...maxSeamY`), placing the cut
     /// simultaneously below `next`'s top sticky chrome / top fade zone and well above `previous`'s bottom
-    /// floating buttons (`↓`), FABs, sticky footers, and CSS bottom fade-out masks.
+    /// floating buttons (`↓`), FABs, sticky footers, and CSS bottom fade-out masks, while avoiding text strokes.
     static func chooseOptimalInteriorSeam(
         previous: PreparedStitchFrame,
         next: PreparedStitchFrame,
@@ -874,6 +1123,20 @@ enum ScrollStitcher {
         minSeamY: Int,
         maxSeamY: Int
     ) -> Int {
+        chooseCleanInteriorSeam(
+            previous: previous, next: next, overlap: overlap,
+            leadingTrim: leadingTrim, minSeamY: minSeamY, maxSeamY: maxSeamY
+        ) ?? maxSeamY
+    }
+
+    static func chooseCleanInteriorSeam(
+        previous: PreparedStitchFrame,
+        next: PreparedStitchFrame,
+        overlap: Int,
+        leadingTrim: Int,
+        minSeamY: Int,
+        maxSeamY: Int
+    ) -> Int? {
         guard maxSeamY > minSeamY,
               let pView = previous.nativeView ?? PixelOps.NativeView(previous.image),
               let nView = next.nativeView ?? PixelOps.NativeView(next.image) else {
@@ -885,51 +1148,123 @@ enum ScrollStitcher {
         guard delta > 0, frameW >= 16 else { return maxSeamY }
 
         let segs = min(16, max(1, frameW / 32))
-        let colsPerSeg = max(2, min(12, frameW / (segs * 2)))
+        let stepX = max(2, frameW / 360)
+        let colsPerSeg = max(2, (frameW / segs) / stepX)
         let pPtr = pView.ptr, nPtr = nView.ptr
         let pBPR = pView.bytesPerRow, nBPR = nView.bytesPerRow
         let pR = pView.rO, pG = pView.gO, pB = pView.bO
         let nR = nView.rO, nG = nView.gO, nB = nView.bO
 
         @inline(__always)
-        func rowError(_ ny: Int) -> (mean: Double, maxSeg: Double) {
+        func rowErrorAndGrad(_ ny: Int) -> (mean: Double, maxSeg: Double, gradMean: Double, gradPeak: Double) {
             let py = ny + delta
-            guard ny >= 0, ny < frameH, py >= 0, py < frameH else { return (1, 1) }
+            guard ny >= 0, ny < frameH, py >= 0, py < frameH else { return (1, 1, 1, 1) }
             let pRow = py * pBPR, nRow = ny * nBPR
+            let pUp = max(0, py - 1) * pBPR, pDn = min(frameH - 1, py + 1) * pBPR
+            let nUp = max(0, ny - 1) * nBPR, nDn = min(frameH - 1, ny + 1) * nBPR
             var total = 0, count = 0, peakSeg = 0.0
+            var gradSum = 0, peakGrad = 0
+
             for s in 0..<segs {
                 let sx0 = (s * frameW) / segs
                 let sx1 = max(sx0 + 1, ((s + 1) * frameW) / segs)
                 let span = sx1 - sx0
                 var segDiff = 0
+                var segGrad = 0
                 for k in 0..<colsPerSeg {
                     let x = sx0 + ((k * 2 + 1) * span) / (colsPerSeg * 2)
                     let pi = pRow + x * 4, ni = nRow + x * 4
-                    segDiff += abs(Int(pPtr[pi + pR]) - Int(nPtr[ni + nR]))
-                        + abs(Int(pPtr[pi + pG]) - Int(nPtr[ni + nG]))
-                        + abs(Int(pPtr[pi + pB]) - Int(nPtr[ni + nB]))
+                    let nr = Int(nPtr[ni + nR]), ng = Int(nPtr[ni + nG]), nb = Int(nPtr[ni + nB])
+                    let pr0 = Int(pPtr[pi + pR]), pg0 = Int(pPtr[pi + pG]), pb0 = Int(pPtr[pi + pB])
+                    let prU = Int(pPtr[pUp + x * 4 + pR]), pgU = Int(pPtr[pUp + x * 4 + pG]), pbU = Int(pPtr[pUp + x * 4 + pB])
+                    let prD = Int(pPtr[pDn + x * 4 + pR]), pgD = Int(pPtr[pDn + x * 4 + pG]), pbD = Int(pPtr[pDn + x * 4 + pB])
+
+                    let d0 = abs(pr0 - nr) + abs(pg0 - ng) + abs(pb0 - nb)
+                    let dU = abs(((pr0 + prU) >> 1) - nr) + abs(((pg0 + pgU) >> 1) - ng) + abs(((pb0 + pbU) >> 1) - nb)
+                    let dD = abs(((pr0 + prD) >> 1) - nr) + abs(((pg0 + pgD) >> 1) - ng) + abs(((pb0 + pbD) >> 1) - nb)
+                    segDiff += min(d0, min(dU, dD))
+
+                    let xl = max(0, x - stepX)
+                    let nxGrad = abs(ng - Int(nPtr[nRow + xl * 4 + nG]))
+                    let nyGrad = max(abs(ng - Int(nPtr[nUp + x * 4 + nG])), abs(ng - Int(nPtr[nDn + x * 4 + nG])))
+                    let pxGrad = abs(pg0 - Int(pPtr[pRow + xl * 4 + pG]))
+                    let pyGrad = max(abs(pg0 - Int(pPtr[pUp + x * 4 + pG])), abs(pg0 - Int(pPtr[pDn + x * 4 + pG])))
+                    let g = max(max(nxGrad, nyGrad), max(pxGrad, pyGrad))
+                    segGrad += g
+                    if g > peakGrad { peakGrad = g }
                 }
                 total += segDiff
+                gradSum += segGrad
                 count += colsPerSeg
                 let segNorm = Double(segDiff) / Double(colsPerSeg * 765)
                 if segNorm > peakSeg { peakSeg = segNorm }
             }
-            return (Double(total) / Double(max(1, count) * 765), peakSeg)
+            let c = max(1, count)
+            return (
+                Double(total) / Double(c * 765),
+                peakSeg,
+                Double(gradSum) / Double(c * 255),
+                Double(peakGrad) / 255.0
+            )
         }
 
-        // Default clearances: top 20% of `next` (sticky headers, top pills, top scroll-fade),
-        // bottom 36% of `previous` (`overlap - y >= bottomClearance`, clearing floating `↓` buttons, FABs & bottom fade).
+        // Lazy row stroke gradient cache computed only on touched rows in [minSeamY - 2 ... maxSeamY + 2].
+        let gCols = min(frameW / 2, 320)
+        var rowGradCache: [Int: Double] = [:]
+        rowGradCache.reserveCapacity(128)
+
+        @inline(__always)
+        func singleRowGradScore(_ y: Int) -> Double {
+            if let cached = rowGradCache[y] { return cached }
+            let py = y + delta
+            guard y >= 0, y < frameH, py >= 0, py < frameH, gCols >= 4 else {
+                rowGradCache[y] = 1.0
+                return 1.0
+            }
+            let nRow = y * nBPR, nUp = max(0, y - 1) * nBPR, nDn = min(frameH - 1, y + 1) * nBPR
+            let pRow = py * pBPR, pUp = max(0, py - 1) * pBPR, pDn = min(frameH - 1, py + 1) * pBPR
+            var gSum = 0
+            var gHit = 0
+            for k in 0..<gCols {
+                let x = (k * frameW) / gCols
+                let xl = max(0, x - 2)
+                let ng = Int(nPtr[nRow + x * 4 + nG])
+                let pg = Int(pPtr[pRow + x * 4 + pG])
+                let nGVal = max(abs(ng - Int(nPtr[nRow + xl * 4 + nG])),
+                                max(abs(ng - Int(nPtr[nUp + x * 4 + nG])), abs(ng - Int(nPtr[nDn + x * 4 + nG]))))
+                let pGVal = max(abs(pg - Int(pPtr[pRow + xl * 4 + pG])),
+                                max(abs(pg - Int(pPtr[pUp + x * 4 + pG])), abs(pg - Int(pPtr[pDn + x * 4 + pG]))))
+                let g = max(nGVal, pGVal)
+                gSum += g
+                if g >= 14 { gHit += 1 }
+            }
+            let meanG = Double(gSum) / Double(gCols * 255)
+            let hitFrac = Double(gHit) / Double(gCols)
+            let score = meanG * 0.7 + hitFrac * 0.6
+            rowGradCache[y] = score
+            return score
+        }
+
+        @inline(__always)
+        func bandStrokePenalty(_ y: Int) -> Double {
+            var peak = 0.0
+            for ry in max(0, y - 2)...min(frameH - 1, y + 2) {
+                let v = singleRowGradScore(ry)
+                if v > peak { peak = v }
+            }
+            return peak
+        }
+
         let defaultTopClearance = max(leadingTrim + (leadingTrim > 0 ? min(24, frameH / 32) : 0), min(180, (frameH * 20) / 100))
         let defaultBottomClearance = min(380, (frameH * 36) / 100)
 
         var safeLow = max(minSeamY, min(maxSeamY, defaultTopClearance))
         var safeHigh = min(maxSeamY, max(minSeamY, overlap - defaultBottomClearance))
 
-        // Dynamically expand top/bottom clearances if a taller floating overlay or deeper fade mask is detected.
         let scanStep = max(4, frameH / 90)
         var probeTop = minSeamY
         while probeTop < min(maxSeamY, frameH / 2) {
-            let err = rowError(probeTop)
+            let err = rowErrorAndGrad(probeTop)
             if err.maxSeg > 0.038 {
                 safeLow = max(safeLow, min(maxSeamY, probeTop + scanStep * 2))
                 probeTop += scanStep
@@ -939,7 +1274,7 @@ enum ScrollStitcher {
         }
         var probeBot = maxSeamY
         while probeBot > max(minSeamY, overlap - (frameH * 55) / 100) {
-            let err = rowError(probeBot)
+            let err = rowErrorAndGrad(probeBot)
             if err.maxSeg > 0.038 {
                 safeHigh = min(safeHigh, max(minSeamY, probeBot - scanStep * 2))
                 probeBot -= scanStep
@@ -950,46 +1285,84 @@ enum ScrollStitcher {
 
         let idealY: Int
         if safeLow <= safeHigh {
-            // Bias slightly toward upper-middle of clean window so maximum dirty bottom tail is discarded.
             idealY = safeLow + ((safeHigh - safeLow) * 2) / 5
         } else {
-            // Fast scroll with compact overlap: allocate 36% clearance to top, 64% clearance to bottom.
             idealY = minSeamY + ((maxSeamY - minSeamY) * 20) / 56
         }
 
-        let searchLo = max(minSeamY, idealY - 56)
-        let searchHi = min(maxSeamY, idealY + 56)
+        let primaryLo = safeLow <= safeHigh ? safeLow : minSeamY
+        let primaryHi = safeLow <= safeHigh ? safeHigh : maxSeamY
         var bestY = idealY
         var bestCost = Double.greatestFiniteMagnitude
         var bestMean = 1.0
         var bestMaxSeg = 1.0
+        var bestBandGrad = 1.0
 
-        var y = searchLo
-        while y <= searchHi {
-            let err = rowError(y)
-            let cost = err.mean + err.maxSeg * 2.2 + Double(abs(y - idealY)) * 0.00008
-            if cost < bestCost {
-                bestCost = cost
-                bestY = y
-                bestMean = err.mean
-                bestMaxSeg = err.maxSeg
+        func scanWindow(lo: Int, hi: Int, requireWhitespace: Bool) {
+            guard hi >= lo else { return }
+            let step = (hi - lo) > 160 ? 2 : 1
+            var localBestY = lo
+            var localBestCost = Double.greatestFiniteMagnitude
+            var y = lo
+            while y <= hi {
+                let stroke = bandStrokePenalty(y)
+                if requireWhitespace, stroke > 0.008 {
+                    y += step
+                    continue
+                }
+                let err = rowErrorAndGrad(y)
+                if requireWhitespace, (err.mean > 0.015 || err.maxSeg > 0.040 || err.gradMean > 0.008) {
+                    y += step
+                    continue
+                }
+                let cost = err.mean + err.maxSeg * 2.2 + stroke * 0.85 + err.gradMean * 0.45 + Double(abs(y - idealY)) * 0.00008
+                if cost < localBestCost {
+                    localBestCost = cost
+                    localBestY = y
+                }
+                if cost < bestCost {
+                    bestCost = cost
+                    bestY = y
+                    bestMean = err.mean
+                    bestMaxSeg = err.maxSeg
+                    bestBandGrad = stroke
+                }
+                y += step
             }
-            y += 2
-        }
-        for refineY in [bestY - 1, bestY + 1] where refineY >= searchLo && refineY <= searchHi {
-            let err = rowError(refineY)
-            let cost = err.mean + err.maxSeg * 2.2 + Double(abs(refineY - idealY)) * 0.00008
-            if cost < bestCost {
-                bestCost = cost
-                bestY = refineY
-                bestMean = err.mean
-                bestMaxSeg = err.maxSeg
+            if step > 1, localBestCost.isFinite {
+                for refineY in [localBestY - 1, localBestY + 1] where refineY >= lo && refineY <= hi {
+                    let stroke = bandStrokePenalty(refineY)
+                    if requireWhitespace, stroke > 0.008 { continue }
+                    let err = rowErrorAndGrad(refineY)
+                    if requireWhitespace, (err.mean > 0.015 || err.maxSeg > 0.040 || err.gradMean > 0.008) { continue }
+                    let cost = err.mean + err.maxSeg * 2.2 + stroke * 0.85 + err.gradMean * 0.45 + Double(abs(refineY - idealY)) * 0.00008
+                    if cost < bestCost {
+                        bestCost = cost
+                        bestY = refineY
+                        bestMean = err.mean
+                        bestMaxSeg = err.maxSeg
+                        bestBandGrad = stroke
+                    }
+                }
             }
         }
 
-        // Only rewind into interior if `previous` and `next` genuinely match there
-        // (protects synthetic dummy-image tests that pass arbitrary non-matching frames to `stitch(_:overlaps:)`).
-        guard bestMean <= 0.065, bestMaxSeg <= 0.18 else { return maxSeamY }
+        scanWindow(lo: primaryLo, hi: primaryHi, requireWhitespace: false)
+
+        // If the nominal safe interior window landed directly across dark strokes/glyphs (common on compact viewports),
+        // expand into surrounding padding ONLY for rows that are provably pure low-gradient background AND low error.
+        if bestBandGrad > 0.015 {
+            let relaxLo = max(minSeamY, max(leadingTrim + 58, min(frameH / 10, 72)))
+            let relaxHi = min(maxSeamY, max(relaxLo, overlap - max(74, defaultBottomClearance / 2)))
+            if relaxLo < primaryLo {
+                scanWindow(lo: relaxLo, hi: min(relaxHi, primaryLo), requireWhitespace: true)
+            }
+            if relaxHi > primaryHi {
+                scanWindow(lo: max(relaxLo, primaryHi), hi: relaxHi, requireWhitespace: true)
+            }
+        }
+
+        guard bestMean <= 0.065, bestMaxSeg <= 0.18 else { return nil }
         return bestY
     }
 
@@ -1486,80 +1859,105 @@ enum ScrollStitcher {
 
     // MARK: - Native 1:1 Pixel Refinement & Stationary-Overlay-Immune Seam Verification
 
-    private static func selectNativeAnchorRows(
-        sample: GrayFrame, frameHeight: Int, minY: Int, maxY: Int, maxRows: Int
+    private static func buildUnifiedNativeAnchorRows(
+        sample: GrayFrame, frameHeight: Int, minY: Int, maxY: Int, targetRows: Int
     ) -> [Int] {
         guard maxY > minY else { return [] }
         let span = maxY - minY
-        if span <= maxRows { return Array(minY..<maxY) }
+        if span <= targetRows { return Array(minY..<maxY) }
 
-        func pickRichRows(loY: Int, hiY: Int) -> [Int] {
-            guard hiY > loY else { return [] }
-            let sH = sample.height
+        let sH = sample.height
+        let strataCount = min(12, max(4, span / 48))
+        let perStratum = max(4, targetRows / strataCount)
+        var chosen: [Int] = []
+        chosen.reserveCapacity(targetRows + strataCount)
+
+        for stratum in 0..<strataCount {
+            let loY = minY + (stratum * span) / strataCount
+            let hiY = minY + ((stratum + 1) * span) / strataCount
+            guard hiY > loY else { continue }
             let sMin = max(0, (loY * sH) / frameHeight)
             let sMax = min(sH, (hiY * sH + frameHeight - 1) / frameHeight)
-            guard sMax > sMin else { return [] }
-            let maxE = (sMin..<sMax).reduce(0) { max($0, sample.rowEnergy[$1]) }
-            let thresh = max(8, maxE / 8)
-            var cands: [Int] = []
-            for sy in sMin..<sMax where sample.rowEnergy[sy] >= thresh {
-                let ny = min(hiY - 1, max(loY, (sy * frameHeight + frameHeight / 2) / sH))
-                cands.append(ny)
+            var rich: [Int] = []
+            if sMax > sMin {
+                let maxE = (sMin..<sMax).reduce(0) { max($0, sample.rowEnergy[$1]) }
+                let thresh = max(8, maxE / 6)
+                for sy in sMin..<sMax where sample.rowEnergy[sy] >= thresh {
+                    let ny = min(hiY - 1, max(loY, (sy * frameHeight + frameHeight / 2) / sH))
+                    rich.append(ny)
+                }
             }
-            guard cands.count >= 10 else { return [] }
-            var out: [Int] = []
-            out.reserveCapacity(maxRows)
-            let step = max(1, cands.count / maxRows)
-            var i = 0
-            while i < cands.count && out.count < maxRows {
-                out.append(cands[i])
-                i += step
+            if !rich.isEmpty {
+                let step = max(1, rich.count / perStratum)
+                var i = 0, added = 0
+                while i < rich.count && added < perStratum {
+                    if chosen.last != rich[i] { chosen.append(rich[i]); added += 1 }
+                    i += step
+                }
+            } else {
+                let step = max(1, (hiY - loY) / max(1, perStratum / 2))
+                var ny = loY
+                while ny < hiY {
+                    if chosen.last != ny { chosen.append(ny) }
+                    ny += step
+                }
             }
-            return out
         }
+        return chosen
+    }
 
-        // Prefer interior rows clear of top/bottom scroll-fade gradient masks whenever the interior has rich texture;
-        // automatically fall back to the full `[minY..<maxY]` span on big-whitespace pages.
-        if span >= 140 {
-            let topPad = min(72, span / 6)
-            let botPad = min(88, span / 5)
-            let interior = pickRichRows(loY: minY + topPad, hiY: maxY - botPad)
-            if interior.count >= 12 { return interior }
-        }
-
-        let fullRich = pickRichRows(loY: minY, hiY: maxY)
-        if !fullRich.isEmpty { return fullRich }
-
-        let step = max(1, span / maxRows)
-        return Array(stride(from: minY, to: maxY, by: step).prefix(maxRows))
+    private static func selectNativeAnchorRows(
+        sample: GrayFrame, frameHeight: Int, minY: Int, maxY: Int, maxRows: Int
+    ) -> [Int] {
+        buildUnifiedNativeAnchorRows(sample: sample, frameHeight: frameHeight, minY: minY, maxY: maxY, targetRows: maxRows)
     }
 
     private struct NativeEval {
         let fgScore, trimmedMaxFg, fullScore, combined: Double
-        let fgCount: Int
+        let fgCount, richRows, verticalBands, verticalSpan, phaseIdx: Int
     }
 
-    /// Evaluates integer vertical shift `prevY = nextY + delta` at 1:1 native pixel resolution.
-    /// Uses an 8x3 (24-cell) 2D spatial grid: drops up to 2 localized 2D cells (immune to FAB + blinking widget + `↓` button),
-    /// while refusing to drop an entire vertical column of mismatched line numbers / order IDs on periodic pages!
+    /// Evaluates vertical shift `prevY = nextY + delta + phase` at 1:1 native pixel resolution across subpixel phases
+    /// (`phaseMode`: `halfStepTwoPhase` scans `{0, +0.5}`, `allFivePhases` sweeps `{-0.5, -0.25, 0, +0.25, +0.5}`,
+    /// or `fixed(idx)` evaluates a single phase), weighting foreground residuals by gradient magnitude.
+    private enum PhaseScanMode {
+        case halfStepTwoPhase
+        case allFivePhases
+        case fixed(Int)
+    }
+
     private static func evaluateNativeShift(
         delta: Int, previous: PixelOps.NativeView, next: PixelOps.NativeView,
-        nextRows: [Int], xRange: Range<Int>
+        nextRows: [Int], xRange: Range<Int>, phaseMode: PhaseScanMode = .allFivePhases, sampleColsLimit: Int = 144
     ) -> NativeEval {
         let w = xRange.upperBound - xRange.lowerBound
         guard w >= 8, !nextRows.isEmpty else {
-            return NativeEval(fgScore: 1, trimmedMaxFg: 1, fullScore: 1, combined: 1, fgCount: 0)
+            return NativeEval(fgScore: 1, trimmedMaxFg: 1, fullScore: 1, combined: 1, fgCount: 0, richRows: 0, verticalBands: 0, verticalSpan: 0, phaseIdx: 2)
         }
-        let sampleCols = min(w, 240)
-        let colBlocks = min(8, max(1, sampleCols / 16))
-        let rowBands = nextRows.count >= 12 ? 3 : 1
+        let sampleCols = min(w, sampleColsLimit)
+        let colBlocks = min(8, max(1, sampleCols / 12))
+        let rowBands = nextRows.count >= 6 ? 3 : (nextRows.count >= 2 ? 2 : 1)
         let totalCells = colBlocks * rowBands
         let checkStationaryMask = abs(delta) >= 6
 
-        var bFullErr = [Int](repeating: 0, count: totalCells)
+        let phaseIndices: [Int] = switch phaseMode {
+        case .halfStepTwoPhase: [2, 4]
+        case .allFivePhases: [0, 1, 2, 3, 4]
+        case let .fixed(idx): [idx]
+        }
+        let phaseCount = phaseIndices.count
+
+        var bFullErr = [Int](repeating: 0, count: phaseCount * totalCells)
+        var bFgErr = [Int](repeating: 0, count: phaseCount * totalCells)
         var bFullCnt = [Int](repeating: 0, count: totalCells)
-        var bFgErr = [Int](repeating: 0, count: totalCells)
         var bFgCnt = [Int](repeating: 0, count: totalCells)
+        var pWeightedFgErr = [Int](repeating: 0, count: phaseCount)
+        var totalFgWeight = 0
+
+        var bandHasFg = [Bool](repeating: false, count: rowBands)
+        var richRowCount = 0
+        var firstRichY = Int.max
+        var lastRichY = -1
 
         let pPtr = previous.ptr, nPtr = next.ptr
         let pBPR = previous.bytesPerRow, nBPR = next.bytesPerRow
@@ -1573,91 +1971,196 @@ enum ScrollStitcher {
             guard py >= 0, py < previous.height, ny >= 0, ny < next.height else { continue }
             let rBand = (rIdx * rowBands) / rowCount
             let bandBase = rBand * colBlocks
+            var rowFgHit = 0
             let pRow = py * pBPR, nRow = ny * nBPR
+            let pUp1 = max(0, py - 1) * pBPR, pDn1 = min(previous.height - 1, py + 1) * pBPR
             let pUpRow = max(0, py - 2) * pBPR, pDnRow = min(previous.height - 1, py + 2) * pBPR
             let nUpRow = max(0, ny - 2) * nBPR, nDnRow = min(next.height - 1, ny + 2) * nBPR
             let pZeroRow = ny * pBPR
             let pZeroUp = max(0, ny - 2) * pBPR, pZeroDn = min(previous.height - 1, ny + 2) * pBPR
+            let nPrevPosRow = py * nBPR
+            let nPrevPosUp = max(0, py - 2) * nBPR, nPrevPosDn = min(next.height - 1, py + 2) * nBPR
 
             for c in 0..<sampleCols {
                 let x = xRange.lowerBound + (c * w) / sampleCols
                 let cellIdx = bandBase + (c * colBlocks) / sampleCols
                 let pi = pRow + x * 4, ni = nRow + x * 4
-                let dr = abs(Int(pPtr[pi + pR]) - Int(nPtr[ni + nR]))
-                let dg = abs(Int(pPtr[pi + pG]) - Int(nPtr[ni + nG]))
-                let db = abs(Int(pPtr[pi + pB]) - Int(nPtr[ni + nB]))
-                let diff = dr + dg + db
+
+                let nr = Int(nPtr[ni + nR]), ng = Int(nPtr[ni + nG]), nb = Int(nPtr[ni + nB])
+                let pr0 = Int(pPtr[pi + pR]), pg0 = Int(pPtr[pi + pG]), pb0 = Int(pPtr[pi + pB])
+                let nr4 = nr << 2, ng4 = ng << 2, nb4 = nb << 2
+                let d0 = abs((pr0 << 2) - nr4) + abs((pg0 << 2) - ng4) + abs((pb0 << 2) - nb4)
 
                 let xl = max(0, x - 2), xr = min(maxX, x + 2)
-                let nLum = Int(nPtr[ni + nG]), pLum = Int(pPtr[pi + pG])
-                let nGrad = abs(nLum - Int(nPtr[nRow + xl * 4 + nG])) + abs(nLum - Int(nPtr[nRow + xr * 4 + nG]))
-                    + abs(nLum - Int(nPtr[nUpRow + x * 4 + nG])) + abs(nLum - Int(nPtr[nDnRow + x * 4 + nG]))
-                let pGrad = abs(pLum - Int(pPtr[pRow + xl * 4 + pG])) + abs(pLum - Int(pPtr[pRow + xr * 4 + pG]))
-                    + abs(pLum - Int(pPtr[pUpRow + x * 4 + pG])) + abs(pLum - Int(pPtr[pDnRow + x * 4 + pG]))
+                let nGrad = abs(ng - Int(nPtr[nRow + xl * 4 + nG])) + abs(ng - Int(nPtr[nRow + xr * 4 + nG]))
+                    + abs(ng - Int(nPtr[nUpRow + x * 4 + nG])) + abs(ng - Int(nPtr[nDnRow + x * 4 + nG]))
+                let pGrad = abs(pg0 - Int(pPtr[pRow + xl * 4 + pG])) + abs(pg0 - Int(pPtr[pRow + xr * 4 + pG]))
+                    + abs(pg0 - Int(pPtr[pUpRow + x * 4 + pG])) + abs(pg0 - Int(pPtr[pDnRow + x * 4 + pG]))
 
-                // Mask out structured viewport-stationary overlay pixels (`prev[x, ny] == next[x, ny]` with strong 2D edges)
-                if checkStationaryMask, nGrad >= 20, diff >= 42 {
-                    let pzi = pZeroRow + x * 4
-                    let zeroDiff = abs(Int(pPtr[pzi + pR]) - Int(nPtr[ni + nR]))
-                        + abs(Int(pPtr[pzi + pG]) - Int(nPtr[ni + nG]))
-                        + abs(Int(pPtr[pzi + pB]) - Int(nPtr[ni + nB]))
-                    if zeroDiff <= 14 {
-                        let pzLum = Int(pPtr[pzi + pG])
-                        let pzGrad = abs(pzLum - Int(pPtr[pZeroRow + xl * 4 + pG])) + abs(pzLum - Int(pPtr[pZeroRow + xr * 4 + pG]))
-                            + abs(pzLum - Int(pPtr[pZeroUp + x * 4 + pG])) + abs(pzLum - Int(pPtr[pZeroDn + x * 4 + pG]))
-                        if pzGrad >= 20 { continue }
+                if checkStationaryMask, d0 >= 168 {
+                    var masked = false
+                    if nGrad >= 20 {
+                        let pzi = pZeroRow + x * 4
+                        let zDiff = abs(Int(pPtr[pzi + pR]) - nr) + abs(Int(pPtr[pzi + pG]) - ng) + abs(Int(pPtr[pzi + pB]) - nb)
+                        if zDiff <= 14 {
+                            let pzLum = Int(pPtr[pzi + pG])
+                            let pzGrad = abs(pzLum - Int(pPtr[pZeroRow + xl * 4 + pG])) + abs(pzLum - Int(pPtr[pZeroRow + xr * 4 + pG]))
+                                + abs(pzLum - Int(pPtr[pZeroUp + x * 4 + pG])) + abs(pzLum - Int(pPtr[pZeroDn + x * 4 + pG]))
+                            if pzGrad >= 20 { masked = true }
+                        }
+                    }
+                    if !masked, pGrad >= 20, py < next.height {
+                        let nzi = nPrevPosRow + x * 4
+                        let zDiff = abs(Int(nPtr[nzi + nR]) - pr0) + abs(Int(nPtr[nzi + nG]) - pg0) + abs(Int(nPtr[nzi + nB]) - pb0)
+                        if zDiff <= 14 {
+                            let nzLum = Int(nPtr[nzi + nG])
+                            let nzGrad = abs(nzLum - Int(nPtr[nPrevPosRow + xl * 4 + nG])) + abs(nzLum - Int(nPtr[nPrevPosRow + xr * 4 + nG]))
+                                + abs(nzLum - Int(nPtr[nPrevPosUp + x * 4 + nG])) + abs(nzLum - Int(nPtr[nPrevPosDn + x * 4 + nG]))
+                            if nzGrad >= 20 { masked = true }
+                        }
+                    }
+                    if masked { continue }
+                }
+
+                bFullCnt[cellIdx] += 1
+                let maxGrad = max(nGrad, pGrad)
+                let isFg = maxGrad >= 16
+                let fgWeight = isFg ? min(128, max(16, maxGrad)) : 0
+                if isFg {
+                    bFgCnt[cellIdx] += 1
+                    rowFgHit += 1
+                    totalFgWeight += fgWeight
+                    bandHasFg[rBand] = true
+                    if ny < firstRichY { firstRichY = ny }
+                    if ny > lastRichY { lastRichY = ny }
+                }
+
+                switch phaseMode {
+                case .halfStepTwoPhase:
+                    let prD = Int(pPtr[pDn1 + x * 4 + pR]), pgD = Int(pPtr[pDn1 + x * 4 + pG]), pbD = Int(pPtr[pDn1 + x * 4 + pB])
+                    let d4 = abs(((pr0 + prD) << 1) - nr4) + abs(((pg0 + pgD) << 1) - ng4) + abs(((pb0 + pbD) << 1) - nb4)
+                    bFullErr[cellIdx] += d0
+                    bFullErr[totalCells + cellIdx] += d4
+                    if isFg {
+                        bFgErr[cellIdx] += d0
+                        bFgErr[totalCells + cellIdx] += d4
+                        pWeightedFgErr[0] += fgWeight * d0
+                        pWeightedFgErr[1] += fgWeight * d4
+                    }
+                case let .fixed(pIdx):
+                    let df: Int
+                    switch pIdx {
+                    case 0:
+                        let prU = Int(pPtr[pUp1 + x * 4 + pR]), pgU = Int(pPtr[pUp1 + x * 4 + pG]), pbU = Int(pPtr[pUp1 + x * 4 + pB])
+                        df = abs(((prU + pr0) << 1) - nr4) + abs(((pgU + pg0) << 1) - ng4) + abs(((pbU + pb0) << 1) - nb4)
+                    case 1:
+                        let prU = Int(pPtr[pUp1 + x * 4 + pR]), pgU = Int(pPtr[pUp1 + x * 4 + pG]), pbU = Int(pPtr[pUp1 + x * 4 + pB])
+                        df = abs((prU + pr0 * 3) - nr4) + abs((pgU + pg0 * 3) - ng4) + abs((pbU + pb0 * 3) - nb4)
+                    case 2:
+                        df = d0
+                    case 3:
+                        let prD = Int(pPtr[pDn1 + x * 4 + pR]), pgD = Int(pPtr[pDn1 + x * 4 + pG]), pbD = Int(pPtr[pDn1 + x * 4 + pB])
+                        df = abs((pr0 * 3 + prD) - nr4) + abs((pg0 * 3 + pgD) - ng4) + abs((pb0 * 3 + pbD) - nb4)
+                    default:
+                        let prD = Int(pPtr[pDn1 + x * 4 + pR]), pgD = Int(pPtr[pDn1 + x * 4 + pG]), pbD = Int(pPtr[pDn1 + x * 4 + pB])
+                        df = abs(((pr0 + prD) << 1) - nr4) + abs(((pg0 + pgD) << 1) - ng4) + abs(((pb0 + pbD) << 1) - nb4)
+                    }
+                    bFullErr[cellIdx] += df
+                    if isFg {
+                        bFgErr[cellIdx] += df
+                        pWeightedFgErr[0] += fgWeight * df
+                    }
+                case .allFivePhases:
+                    let prU = Int(pPtr[pUp1 + x * 4 + pR]), pgU = Int(pPtr[pUp1 + x * 4 + pG]), pbU = Int(pPtr[pUp1 + x * 4 + pB])
+                    let prD = Int(pPtr[pDn1 + x * 4 + pR]), pgD = Int(pPtr[pDn1 + x * 4 + pG]), pbD = Int(pPtr[pDn1 + x * 4 + pB])
+                    let diffs = (
+                        abs(((prU + pr0) << 1) - nr4) + abs(((pgU + pg0) << 1) - ng4) + abs(((pbU + pb0) << 1) - nb4),
+                        abs((prU + pr0 * 3) - nr4) + abs((pgU + pg0 * 3) - ng4) + abs((pbU + pb0 * 3) - nb4),
+                        d0,
+                        abs((pr0 * 3 + prD) - nr4) + abs((pg0 * 3 + pgD) - ng4) + abs((pb0 * 3 + pbD) - nb4),
+                        abs(((pr0 + prD) << 1) - nr4) + abs(((pg0 + pgD) << 1) - ng4) + abs(((pb0 + pbD) << 1) - nb4)
+                    )
+                    bFullErr[cellIdx] += diffs.0
+                    bFullErr[totalCells + cellIdx] += diffs.1
+                    bFullErr[2 * totalCells + cellIdx] += diffs.2
+                    bFullErr[3 * totalCells + cellIdx] += diffs.3
+                    bFullErr[4 * totalCells + cellIdx] += diffs.4
+                    if isFg {
+                        bFgErr[cellIdx] += diffs.0; pWeightedFgErr[0] += fgWeight * diffs.0
+                        bFgErr[totalCells + cellIdx] += diffs.1; pWeightedFgErr[1] += fgWeight * diffs.1
+                        bFgErr[2 * totalCells + cellIdx] += diffs.2; pWeightedFgErr[2] += fgWeight * diffs.2
+                        bFgErr[3 * totalCells + cellIdx] += diffs.3; pWeightedFgErr[3] += fgWeight * diffs.3
+                        bFgErr[4 * totalCells + cellIdx] += diffs.4; pWeightedFgErr[4] += fgWeight * diffs.4
                     }
                 }
-
-                bFullErr[cellIdx] += diff
-                bFullCnt[cellIdx] += 1
-                if max(nGrad, pGrad) >= 16 {
-                    bFgErr[cellIdx] += diff
-                    bFgCnt[cellIdx] += 1
-                }
             }
+            if rowFgHit >= 2 { richRowCount += 1 }
+        }
+
+        let bandsCovered = bandHasFg.reduce(0) { $0 + ($1 ? 1 : 0) }
+        let span = lastRichY >= firstRichY ? (lastRichY - firstRichY) : 0
+        let totalFg = bFgCnt.reduce(0, +)
+        guard bFullCnt.contains(where: { $0 > 0 }) else {
+            return NativeEval(fgScore: 1, trimmedMaxFg: 1, fullScore: 1, combined: 1, fgCount: 0, richRows: 0, verticalBands: 0, verticalSpan: 0, phaseIdx: 2)
         }
 
         let minFgPerCell = rowBands == 3 ? 2 : 4
-        var fullScores: [Double] = [], fgScores: [Double] = [], totalFg = 0
-        fullScores.reserveCapacity(totalCells); fgScores.reserveCapacity(totalCells)
-        for i in 0..<totalCells {
-            if bFullCnt[i] > 0 { fullScores.append(Double(bFullErr[i]) / Double(bFullCnt[i] * 765)) }
-            if bFgCnt[i] >= minFgPerCell {
-                fgScores.append(Double(bFgErr[i]) / Double(bFgCnt[i] * 765))
-                totalFg += bFgCnt[i]
+        var bestResult = NativeEval(fgScore: 1, trimmedMaxFg: 1, fullScore: 1, combined: .greatestFiniteMagnitude, fgCount: totalFg, richRows: richRowCount, verticalBands: bandsCovered, verticalSpan: span, phaseIdx: phaseIndices[0])
+
+        for pSlot in 0..<phaseCount {
+            let cellOffset = pSlot * totalCells
+            var fullScores: [Double] = []
+            var fgScores: [Double] = []
+            fullScores.reserveCapacity(totalCells)
+            fgScores.reserveCapacity(totalCells)
+            for i in 0..<totalCells {
+                if bFullCnt[i] > 0 {
+                    fullScores.append(Double(bFullErr[cellOffset + i]) / Double(bFullCnt[i] * 3060))
+                }
+                if bFgCnt[i] >= minFgPerCell {
+                    fgScores.append(Double(bFgErr[cellOffset + i]) / Double(bFgCnt[i] * 3060))
+                }
+            }
+            guard !fullScores.isEmpty else { continue }
+            let fullAvg = fullScores.reduce(0, +) / Double(fullScores.count)
+
+            let fgCellAvg: Double
+            let trimmedMaxFg: Double
+            if !fgScores.isEmpty {
+                fgScores.sort()
+                let dropFg = (rowBands == 3 && fgScores.count >= 20) ? 1 : 0
+                let keepFg = fgScores.count - dropFg
+                fgCellAvg = fgScores[0..<keepFg].reduce(0, +) / Double(keepFg)
+                trimmedMaxFg = fgScores[keepFg - 1]
+            } else {
+                fgCellAvg = 1.0
+                trimmedMaxFg = 1.0
+            }
+
+            let weightedFg = totalFgWeight > 0 ? (Double(pWeightedFgErr[pSlot]) / Double(totalFgWeight * 3060)) : 1.0
+            let fgCombined = weightedFg * 0.60 + fgCellAvg * 0.40
+            let combined = fgCombined * 0.72 + fullAvg * 0.28
+            if combined < bestResult.combined {
+                bestResult = NativeEval(
+                    fgScore: fgCombined,
+                    trimmedMaxFg: trimmedMaxFg,
+                    fullScore: fullAvg,
+                    combined: combined,
+                    fgCount: totalFg,
+                    richRows: richRowCount,
+                    verticalBands: bandsCovered,
+                    verticalSpan: span,
+                    phaseIdx: phaseIndices[pSlot]
+                )
             }
         }
-        guard !fullScores.isEmpty else {
-            return NativeEval(fgScore: 1, trimmedMaxFg: 1, fullScore: 1, combined: 1, fgCount: 0)
-        }
-        fullScores.sort()
-        let dropFull = rowBands == 3 ? (fullScores.count >= 12 ? 2 : (fullScores.count >= 5 ? 1 : 0)) : (fullScores.count >= 5 ? 1 : 0)
-        let keepFull = fullScores.count - dropFull
-        let fullAvg = fullScores[0..<keepFull].reduce(0, +) / Double(keepFull)
-
-        let fgAvg: Double
-        let trimmedMaxFg: Double
-        if !fgScores.isEmpty {
-            fgScores.sort()
-            let dropFg = rowBands == 3 ? (fgScores.count >= 10 ? 2 : (fgScores.count >= 4 ? 1 : 0)) : (fgScores.count >= 4 ? 1 : 0)
-            let keepFg = fgScores.count - dropFg
-            fgAvg = fgScores[0..<keepFg].reduce(0, +) / Double(keepFg)
-            trimmedMaxFg = fgScores[keepFg - 1]
-        } else {
-            fgAvg = 1.0
-            trimmedMaxFg = 1.0
-        }
-        return NativeEval(
-            fgScore: fgAvg, trimmedMaxFg: trimmedMaxFg, fullScore: fullAvg,
-            combined: fgAvg * 0.72 + fullAvg * 0.28, fgCount: totalFg
-        )
+        return bestResult
     }
 
     private static func refineAndVerifyNative(
         coarseOverlap: Int, radius: Int, previous: PixelOps.NativeView?, next: PixelOps.NativeView?,
-        nextSample: GrayFrame, xRange: Range<Int>, leadPx: Int, trailPx: Int
-    ) -> (overlap: Int, fgScore: Double, trimmedMaxFg: Double, fullScore: Double, combined: Double, fgCount: Int)? {
+        globalAnchors: [Int], xRange: Range<Int>, leadPx: Int, trailPx: Int
+    ) -> (overlap: Int, fgScore: Double, trimmedMaxFg: Double, fullScore: Double, combined: Double, fgCount: Int, richRows: Int, verticalBands: Int, verticalSpan: Int, phaseIdx: Int, usedAnchors: [Int])? {
         guard let previous, let next else { return nil }
         let frameH = min(previous.height, next.height)
         let lower = max(max(12, leadPx + trailPx + 12), coarseOverlap - radius)
@@ -1666,43 +2169,132 @@ enum ScrollStitcher {
 
         let validNextEnd = lower - trailPx
         guard validNextEnd - leadPx >= 12 else { return nil }
-        let anchorRows = selectNativeAnchorRows(
-            sample: nextSample, frameHeight: frameH,
-            minY: leadPx, maxY: validNextEnd, maxRows: 44
-        )
+
+        let rawSpan = validNextEnd - leadPx
+        var anchorRows: [Int]
+        if rawSpan >= 260 {
+            let fadeTop = min(60, rawSpan / 10)
+            let fadeBot = min(76, rawSpan / 8)
+            let interior = globalAnchors.filter { $0 >= leadPx + fadeTop && $0 < validNextEnd - fadeBot }
+            anchorRows = interior.count >= 20 ? interior : globalAnchors.filter { $0 >= leadPx && $0 < validNextEnd }
+        } else {
+            anchorRows = globalAnchors.filter { $0 >= leadPx && $0 < validNextEnd }
+            if anchorRows.count < 12, rawSpan >= 20 {
+                let denseLo = leadPx + min(4, rawSpan / 6)
+                let denseHi = validNextEnd - min(4, rawSpan / 6)
+                let step = max(2, (denseHi - denseLo) / 14)
+                var merged = Set(anchorRows)
+                var ry = denseLo
+                while ry < denseHi {
+                    merged.insert(ry)
+                    ry += step
+                }
+                anchorRows = merged.sorted()
+            }
+        }
         guard !anchorRows.isEmpty else { return nil }
 
+        // Stage 1: locate best integer basin on strided anchor rows & lighter columns (~4x faster),
+        // Stage 2: polish `[bestOv - 1 ... bestOv + 1]` on ALL unified `anchorRows` & 5 quarter phases so scores are 100% comparable!
+        let coarseRows: [Int]
+        if anchorRows.count > 32 {
+            coarseRows = stride(from: 0, to: anchorRows.count, by: 2).map { anchorRows[$0] }
+        } else {
+            coarseRows = anchorRows
+        }
         var bestOv = coarseOverlap
-        var bestEval = NativeEval(fgScore: 1, trimmedMaxFg: 1, fullScore: 1, combined: .greatestFiniteMagnitude, fgCount: 0)
+        var bestCoarseComb = Double.greatestFiniteMagnitude
         for cand in lower...upper {
             let delta = frameH - cand
-            let ev = evaluateNativeShift(delta: delta, previous: previous, next: next, nextRows: anchorRows, xRange: xRange)
-            if ev.combined < bestEval.combined { bestEval = ev; bestOv = cand }
+            let ev = evaluateNativeShift(
+                delta: delta, previous: previous, next: next,
+                nextRows: coarseRows, xRange: xRange, phaseMode: .halfStepTwoPhase, sampleColsLimit: 72
+            )
+            if ev.combined < bestCoarseComb { bestCoarseComb = ev.combined; bestOv = cand }
+        }
+        guard bestCoarseComb.isFinite else { return nil }
+
+        let polishCenter = bestOv
+        var bestEval = NativeEval(fgScore: 1, trimmedMaxFg: 1, fullScore: 1, combined: .greatestFiniteMagnitude, fgCount: 0, richRows: 0, verticalBands: 0, verticalSpan: 0, phaseIdx: 2)
+        var bestPolishRank = Double.greatestFiniteMagnitude
+        for cand in max(lower, polishCenter - 1)...min(upper, polishCenter + 1) {
+            let delta = frameH - cand
+            let ev = evaluateNativeShift(
+                delta: delta, previous: previous, next: next,
+                nextRows: anchorRows, xRange: xRange, phaseMode: .allFivePhases, sampleColsLimit: 104
+            )
+            let rank = ev.combined + Double(abs(ev.phaseIdx - 2)) * 1e-6
+            if rank < bestPolishRank {
+                bestPolishRank = rank
+                bestEval = ev
+                bestOv = cand
+            }
         }
         guard bestEval.combined.isFinite else { return nil }
-        return (bestOv, bestEval.fgScore, bestEval.trimmedMaxFg, bestEval.fullScore, bestEval.combined, bestEval.fgCount)
+        // Apply unbiased round-to-even when optimal subpixel phase lands cleanly on a half-pixel midpoint (+/-0.5).
+        let roundedOv: Int
+        if abs(bestEval.phaseIdx - 2) == 2 {
+            let subpixelDelta = Double(frameH - bestOv) + (Double(bestEval.phaseIdx) - 2.0) * 0.25
+            let evenOv = frameH - Int(subpixelDelta.rounded(.toNearestOrEven))
+            roundedOv = (evenOv >= lower && evenOv <= upper) ? evenOv : bestOv
+        } else {
+            roundedOv = bestOv
+        }
+        return (roundedOv, bestEval.fgScore, bestEval.trimmedMaxFg, bestEval.fullScore, bestEval.combined, bestEval.fgCount, bestEval.richRows, bestEval.verticalBands, bestEval.verticalSpan, bestEval.phaseIdx, anchorRows)
     }
 
-    private static func isSharpNativeLocalMinimum(
-        overlap: Int, previous: PixelOps.NativeView?, next: PixelOps.NativeView?,
-        nextSample: GrayFrame, xRange: Range<Int>, leadPx: Int, trailPx: Int, bestCombined: Double
-    ) -> Bool {
-        guard let previous, let next else { return false }
+    private static func computePeakUniqueness(
+        bestOverlap: Int,
+        bestCombined: Double,
+        bestRank: Double,
+        bestPhaseIdx: Int,
+        bestFgCount: Int,
+        isShortOverlap: Bool,
+        leadPx: Int,
+        trailPx: Int,
+        anchorRows: [Int],
+        otherCandidates: [(overlap: Int, fgCount: Int, rankScore: Double)],
+        previous: PixelOps.NativeView?,
+        next: PixelOps.NativeView?,
+        xRange: Range<Int>
+    ) -> (ratio: Double, psr: Double) {
+        guard let previous, let next, !anchorRows.isEmpty else { return (1.0, 0.0) }
         let frameH = min(previous.height, next.height)
-        let validNextEnd = max(leadPx + 12, overlap - trailPx)
-        let anchorRows = selectNativeAnchorRows(sample: nextSample, frameHeight: frameH, minY: leadPx, maxY: validNextEnd, maxRows: 32)
-        guard !anchorRows.isEmpty else { return false }
-        let delta = frameH - overlap
-        var neighborScore = 0.0, checks = 0
-        for offset in [-10, 10] {
-            let testOv = overlap + offset
-            guard testOv >= 12, testOv < frameH else { continue }
-            let ev = evaluateNativeShift(delta: delta - offset, previous: previous, next: next, nextRows: anchorRows, xRange: xRange)
-            neighborScore += ev.combined
-            checks += 1
+        let minValidOv = max(12, leadPx + trailPx + 12)
+        var localScores: [Double] = []
+        localScores.reserveCapacity(8)
+        for offset in [-12, -9, -6, -4, 4, 6, 9, 12] {
+            let testOv = bestOverlap + offset
+            guard testOv >= minValidOv, testOv < frameH else { continue }
+            let ev = evaluateNativeShift(
+                delta: frameH - testOv,
+                previous: previous,
+                next: next,
+                nextRows: anchorRows,
+                xRange: xRange,
+                phaseMode: .fixed(bestPhaseIdx),
+                sampleColsLimit: 96
+            )
+            localScores.append(ev.combined)
         }
-        guard checks > 0 else { return false }
-        return (neighborScore / Double(checks)) > max(bestCombined * 2.2, bestCombined + 0.025)
+        guard !localScores.isEmpty else { return (1.0, 0.0) }
+
+        let minLocal = localScores.min() ?? 1.0
+        let localMean = localScores.reduce(0, +) / Double(localScores.count)
+        let localVar = localScores.reduce(0.0) { $0 + ($1 - localMean) * ($1 - localMean) } / Double(localScores.count)
+        let psr = (localMean - bestCombined) / max(0.005, sqrt(localVar))
+
+        let localRatio = minLocal / max(0.007, bestCombined)
+        let minOtherRank = otherCandidates
+            .filter { cand in
+                guard abs(cand.overlap - bestOverlap) >= 6 else { return false }
+                if isShortOverlap { return true }
+                return cand.overlap >= min((bestOverlap * 2) / 3, frameH / 4) || cand.fgCount * 2 >= bestFgCount
+            }
+            .map(\.rankScore)
+            .min() ?? 1.0
+        let candRatio = minOtherRank / max(0.007, bestRank)
+        return (min(localRatio, candRatio), psr)
     }
 
     private static func verifyNativeUpward(
@@ -1719,7 +2311,7 @@ enum ScrollStitcher {
         let anchorRows = selectNativeAnchorRows(sample: nextSample, frameHeight: frameH, minY: validNextStart, maxY: validNextEnd, maxRows: 36)
         var bestU = upDeltaPx, bestScore = Double.greatestFiniteMagnitude
         for u in lower...upper {
-            let ev = evaluateNativeShift(delta: -u, previous: previous, next: next, nextRows: anchorRows, xRange: xRange)
+            let ev = evaluateNativeShift(delta: -u, previous: previous, next: next, nextRows: anchorRows, xRange: xRange, phaseMode: .halfStepTwoPhase)
             if ev.fgCount >= 20, ev.fgScore < 0.055, ev.trimmedMaxFg < 0.10, ev.fullScore < 0.035, ev.combined < 0.048, ev.combined < bestScore {
                 bestScore = ev.combined
                 bestU = u
@@ -1787,12 +2379,12 @@ enum ScrollStitcher {
 
         let step = max(1, exact / 24)
         let headerRows = Array(stride(from: 0, to: exact, by: step))
-        let statEval = evaluateNativeShift(delta: 0, previous: previous, next: next, nextRows: headerRows, xRange: xRange)
+        let statEval = evaluateNativeShift(delta: 0, previous: previous, next: next, nextRows: headerRows, xRange: xRange, phaseMode: .fixed(2))
         guard statEval.fgCount >= 16, statEval.fullScore < 0.022, statEval.fgScore < 0.055 else { return 0 }
 
         let scrolledRows = headerRows.filter { $0 + scrollDelta < frameH }
         if scrolledRows.count >= 4 {
-            let scrolledEval = evaluateNativeShift(delta: scrollDelta, previous: previous, next: next, nextRows: scrolledRows, xRange: xRange)
+            let scrolledEval = evaluateNativeShift(delta: scrollDelta, previous: previous, next: next, nextRows: scrolledRows, xRange: xRange, phaseMode: .halfStepTwoPhase)
             if scrolledEval.fullScore < 0.025 && scrolledEval.fgScore < 0.06 { return 0 }
         }
         return exact
@@ -1857,12 +2449,12 @@ enum ScrollStitcher {
         let startY = frameH - exact
         let step = max(1, exact / 24)
         let footerRows = Array(stride(from: startY, to: frameH, by: step))
-        let statEval = evaluateNativeShift(delta: 0, previous: previous, next: next, nextRows: footerRows, xRange: xRange)
+        let statEval = evaluateNativeShift(delta: 0, previous: previous, next: next, nextRows: footerRows, xRange: xRange, phaseMode: .fixed(2))
         guard statEval.fgCount >= 20, statEval.fullScore < 0.02, statEval.fgScore < 0.05 else { return 0 }
 
         let scrolledNextRows = footerRows.compactMap { $0 - scrollDelta >= 0 ? $0 - scrollDelta : nil }
         if scrolledNextRows.count >= 4 {
-            let scrolledEval = evaluateNativeShift(delta: scrollDelta, previous: previous, next: next, nextRows: scrolledNextRows, xRange: xRange)
+            let scrolledEval = evaluateNativeShift(delta: scrollDelta, previous: previous, next: next, nextRows: scrolledNextRows, xRange: xRange, phaseMode: .halfStepTwoPhase)
             if scrolledEval.fullScore < 0.025 && scrolledEval.fgScore < 0.06 { return 0 }
         }
         return exact
@@ -2032,6 +2624,7 @@ private enum PixelOps {
         views.reserveCapacity(slices.count)
         for s in slices {
             guard s.image.width == width, s.image.bitmapInfo == info,
+                  s.image.colorSpace?.name == first.colorSpace?.name || s.image.colorSpace == first.colorSpace,
                   s.startY >= 0, s.height > 0, s.startY + s.height <= s.image.height,
                   let v = UncroppedRawView(s.image) else { return nil }
             views.append((v, s.startY, s.height))

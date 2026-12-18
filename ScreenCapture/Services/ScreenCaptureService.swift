@@ -106,11 +106,15 @@ final class ScreenCaptureService {
         cfg.queueDepth = LongCapturePipelinePolicy.queueDepth
         cfg.showsCursor = false
         let stream = RegionCaptureStream(filter: filter, configuration: cfg, frameHandler: onFrame, errorHandler: onError)
-        try await stream.start()
-        // Seed Frame 0 immediately so static viewports are captured before the first scroll event arrives.
+        // Seed Frame 0 BEFORE starting SCStream so initial static state strictly precedes any stream scroll frame
+        // and uses the exact same normalized color space / BGRA layout.
         if let initialFrame = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) {
-            await onFrame(initialFrame)
+            let targetSpace = CGColorSpace(name: cfg.colorSpaceName)
+                ?? CGColorSpace(name: CGColorSpace.sRGB)
+                ?? CGColorSpaceCreateDeviceRGB()
+            await onFrame(RegionCaptureStream.normalizedFrameImage(initialFrame, targetColorSpace: targetSpace))
         }
+        try await stream.start()
         return stream
     }
 

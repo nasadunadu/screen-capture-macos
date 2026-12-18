@@ -409,6 +409,113 @@ final class ScrollStitcherRealWorldStressTests: XCTestCase {
         XCTAssertLessThan(pixelMAE(stitched, expected), 0.5, "High-speed burst stitch has seam artifacts")
     }
 
+    // MARK: - 20. Warm-Paper Dual-Column High-Contrast KPI Cards + List (Production Repro Layout & Autocorrelation)
+    func testWarmPaperDualColumnKPICardsSubpixelScrollAndRowAutocorrelation() throws {
+        let doc = renderWarmPaperKPICardBoard(width: 1252, height: 2400)
+        let vpH = 956
+        let ys: [Double] = [0, 18.25, 42.5, 78.75, 134.25, 206.5, 294.75, 402.25, 528.5, 672.25]
+        let frames = try ys.map { try cropSubpixel(doc, y: $0, height: vpH) }
+
+        var acc = IncrementalStitchAccumulator()
+        try acc.appendFirst(PreparedStitchFrame(frames[0]))
+        var prev = PreparedStitchFrame(frames[0])
+        for i in 1..<frames.count {
+            let cur = PreparedStitchFrame(frames[i])
+            let trueDelta = ys[i] - ys[i - 1]
+            let outcome = ScrollStitcher.alignmentOutcome(previous: prev, next: cur)
+            guard case let .aligned(align) = outcome else {
+                XCTFail("Expected alignment at step \(i) (y=\(ys[i])), got \(outcome)")
+                return
+            }
+            XCTAssertLessThanOrEqual(abs(Double(align.scrollDelta) - trueDelta), 1.0, "Subpixel KPI step \(i) delta drifted")
+            XCTAssertGreaterThan(align.overlap, vpH / 5, "Falsely picked short-overlap candidate on KPI cards at step \(i)")
+            try acc.appendNext(cur, alignment: align, allowInteriorRewind: true, requireCleanSeam: true)
+            prev = cur
+        }
+
+        let stitched = try acc.render()
+        let expectedH = Int(ys.last!.rounded()) + vpH
+        XCTAssertLessThanOrEqual(abs(stitched.height - expectedH), 2, "Warm-paper KPI subpixel scroll height drifted")
+
+        let ghostBand = findUnexpectedDuplicateBand(in: stitched, minDy: 4, maxDy: 120)
+        XCTAssertNil(ghostBand, "Detected duplicated band ghosting: \(ghostBand ?? "")")
+    }
+
+    // MARK: - 21. Subpixel Fractional Scroll Precision (0.25 / 0.50 / 0.75 px Pairwise Zero False Positives)
+    func testSubpixelQuarterHalfThreeQuarterOffsetsHaveZeroFalsePositives() throws {
+        let doc = renderWarmPaperKPICardBoard(width: 1200, height: 2200)
+        let vpH = 920
+        for y0 in [40, 120, 210] {
+            let base = PreparedStitchFrame(try cropSubpixel(doc, y: Double(y0), height: vpH))
+            for delta in stride(from: 24, through: 360, by: 48) {
+                for frac in [0.25, 0.50, 0.75] {
+                    let trueD = Double(delta) + frac
+                    guard Double(y0) + trueD + Double(vpH) + 2 < Double(doc.height) else { continue }
+                    let moved = PreparedStitchFrame(try cropSubpixel(doc, y: Double(y0) + trueD, height: vpH))
+                    let align = try XCTUnwrap(
+                        ScrollStitcher.alignment(previous: base, next: moved),
+                        "Rejected valid subpixel step y0=\(y0) d=\(trueD)"
+                    )
+                    XCTAssertLessThanOrEqual(
+                        abs(Double(align.scrollDelta) - trueD), 1.0,
+                        "Subpixel error >1px at y0=\(y0) d=\(trueD): got \(align.scrollDelta) (src=\(align.source))"
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - 22. Interior Seam Chooser Strictly Avoids Big KPI Numerals & Rejects Mismatched Seams
+    func testChooseCleanInteriorSeamAvoidsKPIGlyphStrokesAndRejectsDirtyFrames() throws {
+        let doc = renderWarmPaperKPICardBoard(width: 1252, height: 1800)
+        let vpH = 600
+        let f0 = PreparedStitchFrame(try cropSubpixel(doc, y: 0, height: vpH))
+        // d = 120 -> ov = 480; KPI row 2 bold numerals ("38.6 KB" / "451.4 KB") sit around y=260..320 (next y=140..200).
+        let f1 = PreparedStitchFrame(try cropSubpixel(doc, y: 120.25, height: vpH))
+        let seamY = try XCTUnwrap(
+            ScrollStitcher.chooseCleanInteriorSeam(
+                previous: f0, next: f1, overlap: 480, leadingTrim: 0, minSeamY: 120, maxSeamY: 360
+            )
+        )
+        let maxStrokeEnergy = maxHorizontalBandGradient(in: f1.image, aroundY: seamY, radius: 2)
+        XCTAssertLessThan(maxStrokeEnergy, 8.0, "Interior seam \(seamY) sliced through foreground text/strokes (grad=\(maxStrokeEnergy))")
+
+        // Mismatched dark/high-contrast frame at seam must return nil instead of blindly falling back to maxSeamY.
+        let unrelatedDark = PreparedStitchFrame(renderRichArticle(width: 1252, height: vpH, darkMode: true))
+        XCTAssertNil(
+            ScrollStitcher.chooseCleanInteriorSeam(
+                previous: f0, next: unrelatedDark, overlap: 300, leadingTrim: 0, minSeamY: 60, maxSeamY: 260
+            )
+        )
+    }
+
+    // MARK: - 23. Periodic Borders + Sticky Chrome: Reject 0% Body Overlap & Prefer Large True Overlap
+    func testPeriodicChromeZeroOverlapRejectedWhileLargeSubpixelOverlapWins() throws {
+        let doc = renderWarmPaperKPICardBoard(width: 1252, height: 3200)
+        let header = renderStickyHeaderBanner(width: 1252, height: 100)
+        let footer = renderStickyFooterBanner(width: 1252, height: 160)
+        let vpH = 960
+        let bodyH = vpH - header.height - footer.height
+
+        func makeChromeFrame(y: Double) throws -> CGImage {
+            let body = try cropSubpixel(doc, y: y, height: bodyH)
+            return composeChromeBands(body: body, header: header, footer: footer)
+        }
+
+        // True large overlap (delta = 180.5 -> overlap = 779, bodyOverlap = 519) under subpixel scroll must win reliably.
+        let fA = PreparedStitchFrame(try makeChromeFrame(y: 120))
+        let fB = PreparedStitchFrame(try makeChromeFrame(y: 300.5))
+        let aligned = try XCTUnwrap(ScrollStitcher.alignment(previous: fA, next: fB))
+        XCTAssertLessThanOrEqual(abs(Double(aligned.scrollDelta) - 180.5), 1.0)
+
+        // 0% body overlap (delta = 760 > bodyH = 700, repeating card chrome present) MUST be rejected as nil.
+        let fNoOv = PreparedStitchFrame(try makeChromeFrame(y: 880.5))
+        XCTAssertNil(
+            ScrollStitcher.alignment(previous: fA, next: fNoOv),
+            "Non-overlapping repeating chrome frames must never align falsely"
+        )
+    }
+
     // MARK: - Helpers & Synthetic Real-World Renderers
 
     private func crop(_ image: CGImage, y: Int, height: Int) throws -> CGImage {
@@ -676,5 +783,172 @@ final class ScrollStitcherRealWorldStressTests: XCTestCase {
             drawText(ctx, "↓", x: bx + 12, topY: by + 9, docH: H, size: 19, color: CGColor(gray: 0.22, alpha: 1), mono: true)
         }
         return ctx.makeImage()!
+    }
+
+    /// Crops a viewport image at fractional `y` using bilinear/high-quality interpolation (modeling Chromium smooth scroll).
+    private func cropSubpixel(_ image: CGImage, y: Double, height: Int) throws -> CGImage {
+        let W = image.width, H = image.height
+        let yi = Int(floor(y))
+        let sub = y - Double(yi)
+        guard yi >= 0, yi + height + (sub > 0 ? 1 : 0) <= H else {
+            throw XCTSkip("Subpixel crop out of bounds")
+        }
+        let ctx = CGContext(
+            data: nil, width: W, height: height, bitsPerComponent: 8, bytesPerRow: W * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        )!
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: CGFloat(-(H - yi - height)) + CGFloat(sub), width: CGFloat(W), height: CGFloat(H)))
+        return ctx.makeImage()!
+    }
+
+    /// Renders a warm-paper (`#FAF6EE`) two-column KPI card page ("38.6 KB" / "451.4 KB") followed by a dense list.
+    private func renderWarmPaperKPICardBoard(width: Int, height: Int) -> CGImage {
+        let ctx = makeContext(width: width, height: height)
+        let H = CGFloat(height)
+        let warmBg = CGColor(red: 0.980, green: 0.965, blue: 0.933, alpha: 1)
+        let cardBg = CGColor(red: 0.996, green: 0.988, blue: 0.969, alpha: 1)
+        let border = CGColor(red: 0.855, green: 0.831, blue: 0.784, alpha: 1)
+        let ink = CGColor(red: 0.118, green: 0.110, blue: 0.098, alpha: 1)
+        let subInk = CGColor(red: 0.435, green: 0.408, blue: 0.369, alpha: 1)
+        let badgeFill = CGColor(red: 0.910, green: 0.945, blue: 0.898, alpha: 1)
+
+        fillTopRect(ctx, x: 0, topY: 0, w: CGFloat(width), h: H, docH: H, color: warmBg)
+        fillTopRect(ctx, x: 40, topY: 28, w: CGFloat(width - 80), h: 52, docH: H, color: cardBg)
+        drawText(ctx, "Orca Storage Overview · Warm Ledger Board", x: 64, topY: 42, docH: H, size: 22, color: ink)
+
+        // Two rows of two-column KPI cards with thin 1px repeating borders + bold figures ("38.6 KB" & "451.4 KB").
+        let cardMetrics: [(String, String, String)] = [
+            ("TRANSCRIPT INDEX", "38.6 KB", "Compact cache slice #A1"),
+            ("ARTIFACT ARCHIVE", "192.3 KB", "Verified snapshot #B2"),
+            ("FULL TELEMETRY LOG", "451.4 KB", "Live session payload #C3"),
+            ("MEDIA INDEX STORE", "884.0 KB", "Deduplicated pool #D4")
+        ]
+        let colW = CGFloat(width - 104) / 2
+        for idx in 0..<cardMetrics.count {
+            let row = idx / 2, col = idx % 2
+            let cx = 40 + CGFloat(col) * (colW + 24)
+            let cy = CGFloat(100 + row * 144)
+            let cardH: CGFloat = 122
+            fillTopRect(ctx, x: cx, topY: cy, w: colW, h: cardH, docH: H, color: cardBg)
+            fillTopRect(ctx, x: cx, topY: cy, w: colW, h: 1, docH: H, color: border)
+            fillTopRect(ctx, x: cx, topY: cy + cardH - 1, w: colW, h: 1, docH: H, color: border)
+            fillTopRect(ctx, x: cx + 22, topY: cy + 16, w: 150, h: 20, docH: H, color: badgeFill)
+            drawText(ctx, cardMetrics[idx].0, x: cx + 28, topY: cy + 18, docH: H, size: 12, color: subInk, mono: true)
+            drawText(ctx, cardMetrics[idx].1, x: cx + 22, topY: cy + 44, docH: H, size: 36, color: ink, mono: true)
+            drawText(ctx, cardMetrics[idx].2, x: cx + 22, topY: cy + 90, docH: H, size: 14, color: subInk)
+        }
+
+        // Dense heterogeneous list section below y = 410 all the way to `height`.
+        var y = 412
+        var item = 1
+        while y < height - 56 {
+            let rowH = 54
+            fillTopRect(ctx, x: 40, topY: CGFloat(y), w: CGFloat(width - 80), h: CGFloat(rowH - 8), docH: H, color: cardBg)
+            fillTopRect(ctx, x: 40, topY: CGFloat(y + rowH - 9), w: CGFloat(width - 80), h: 1, docH: H, color: border)
+            drawText(ctx, String(format: "#%04d  Chunk_%02d  checksum=%04X", item, item * 3, (item * 7919) & 0xFFFF),
+                     x: 64, topY: CGFloat(y + 12), docH: H, size: 16, color: ink, mono: true)
+            drawText(ctx, "Size: \(12 + (item * 37) % 890) KB · Path /session/\(item)/artifact_\((item * 13) % 97).json",
+                     x: 520, topY: CGFloat(y + 14), docH: H, size: 14, color: subInk)
+            y += rowH
+            item += 1
+        }
+        return ctx.makeImage()!
+    }
+
+    private func renderStickyHeaderBanner(width: Int, height: Int) -> CGImage {
+        let ctx = makeContext(width: width, height: height)
+        let H = CGFloat(height)
+        fillTopRect(ctx, x: 0, topY: 0, w: CGFloat(width), h: H, docH: H, color: CGColor(red: 0.94, green: 0.95, blue: 0.97, alpha: 1))
+        fillTopRect(ctx, x: 0, topY: H - 2, w: CGFloat(width), h: 2, docH: H, color: CGColor(gray: 0.78, alpha: 1))
+        drawText(ctx, "Fixed Top Command Header · Filter · Export", x: 36, topY: 36, docH: H, size: 22, color: CGColor(gray: 0.14, alpha: 1))
+        return ctx.makeImage()!
+    }
+
+    private func renderStickyFooterBanner(width: Int, height: Int) -> CGImage {
+        let ctx = makeContext(width: width, height: height)
+        let H = CGFloat(height)
+        fillTopRect(ctx, x: 0, topY: 0, w: CGFloat(width), h: H, docH: H, color: CGColor(red: 0.93, green: 0.94, blue: 0.96, alpha: 1))
+        fillTopRect(ctx, x: 0, topY: 0, w: CGFloat(width), h: 2, docH: H, color: CGColor(gray: 0.76, alpha: 1))
+        drawText(ctx, "Fixed Composer Bar · Command Prompt Input", x: 40, topY: 56, docH: H, size: 18, color: CGColor(gray: 0.25, alpha: 1))
+        return ctx.makeImage()!
+    }
+
+    private func composeChromeBands(body: CGImage, header: CGImage, footer: CGImage) -> CGImage {
+        let w = body.width, h = body.height + header.height + footer.height
+        let ctx = makeContext(width: w, height: h)
+        ctx.draw(body, in: CGRect(x: 0, y: footer.height, width: w, height: body.height))
+        ctx.draw(header, in: CGRect(x: 0, y: footer.height + body.height, width: w, height: header.height))
+        ctx.draw(footer, in: CGRect(x: 0, y: 0, width: w, height: footer.height))
+        return ctx.makeImage()!
+    }
+
+    /// Computes maximum mean absolute gradient across `[aroundY - radius ... aroundY + radius]`.
+    private func maxHorizontalBandGradient(in image: CGImage, aroundY: Int, radius: Int) -> Double {
+        let w = image.width, h = image.height
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        buf.withUnsafeMutableBytes { ptr in
+            let ctx = CGContext(data: ptr.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        var worst = 0.0
+        for y in max(1, aroundY - radius)...min(h - 2, aroundY + radius) {
+            var sum = 0
+            for x in stride(from: 2, to: w - 2, by: 2) {
+                let i = (y * w + x) * 4, il = (y * w + x - 2) * 4, iu = ((y - 1) * w + x) * 4
+                let gx = abs(Int(buf[i + 1]) - Int(buf[il + 1]))
+                let gy = abs(Int(buf[i + 1]) - Int(buf[iu + 1]))
+                sum += max(gx, gy)
+            }
+            worst = max(worst, Double(sum) / Double(max(1, (w - 4) / 2)))
+        }
+        return worst
+    }
+
+    /// Scans `dy in minDy...maxDy` over a `bandH`-row sliding window across ink-heavy text rows to detect unexpected ghost bands.
+    private func findUnexpectedDuplicateBand(in image: CGImage, minDy: Int, maxDy: Int) -> String? {
+        let w = image.width, h = image.height, bandH = 12
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        buf.withUnsafeMutableBytes { ptr in
+            let ctx = CGContext(data: ptr.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        let stepX = max(2, w / 240)
+        func rowGrad(_ y: Int) -> Double {
+            guard y > 0, y < h else { return 0 }
+            var g = 0, cnt = 0
+            var x = 2
+            while x < w - 2 {
+                let i = (y * w + x) * 4, il = (y * w + x - 2) * 4, iu = ((y - 1) * w + x) * 4
+                g += max(abs(Int(buf[i + 1]) - Int(buf[il + 1])), abs(Int(buf[i + 1]) - Int(buf[iu + 1])))
+                cnt += 1; x += stepX
+            }
+            return Double(g) / Double(max(1, cnt))
+        }
+        let grads = (0..<h).map(rowGrad)
+        for y in 0..<(h - maxDy - bandH) {
+            let activeRows = (0..<bandH).filter { grads[y + $0] > 7.5 }.count
+            guard activeRows >= 6 else { continue }
+            for dy in minDy...maxDy {
+                var diff = 0, cnt = 0
+                for off in 0..<bandH {
+                    let r0 = (y + off) * w * 4, r1 = (y + off + dy) * w * 4
+                    var x = 0
+                    while x < w {
+                        let i0 = r0 + x * 4, i1 = r1 + x * 4
+                        diff += abs(Int(buf[i0]) - Int(buf[i1])) + abs(Int(buf[i0 + 1]) - Int(buf[i1 + 1])) + abs(Int(buf[i0 + 2]) - Int(buf[i1 + 2]))
+                        cnt += 3; x += stepX
+                    }
+                }
+                let mae = Double(diff) / Double(max(1, cnt))
+                if mae < 1.5 {
+                    return "band y=\(y) matches y+\(dy) (\(y + dy)) with MAE=\(String(format: "%.2f", mae))"
+                }
+            }
+        }
+        return nil
     }
 }

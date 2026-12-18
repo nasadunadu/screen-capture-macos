@@ -1,12 +1,74 @@
 import AppKit
+import ImageIO
 import QuartzCore
 import SwiftUI
+import UniformTypeIdentifiers
+
+private final class ForensicsRecorder {
+    static let maxEntries = 30
+    private var stepIndex = 0
+    private var recordedDirs: [URL] = []
+
+    private lazy var baseDir: URL? = {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return caches.appendingPathComponent("com.nasa.ScreenCapture/forensics", isDirectory: true)
+    }()
+
+    func record(
+        previous: CGImage,
+        next: CGImage,
+        sequence: UInt64,
+        diagnostics: StitchDiagnostics,
+        seamY: Int?
+    ) {
+        guard LongCaptureForensics.isEnabled, let root = baseDir else { return }
+        stepIndex += 1
+        var payload = diagnostics
+        payload.seamY = seamY
+        let stepName = String(format: "step_%04d_seq_%llu", stepIndex, sequence)
+        let dir = root.appendingPathComponent(stepName, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(payload)
+            try data.write(to: dir.appendingPathComponent("meta.json"), options: .atomic)
+            Self.writePNG(previous, to: dir.appendingPathComponent("prev.png"))
+            Self.writePNG(next, to: dir.appendingPathComponent("next.png"))
+            recordedDirs.append(dir)
+            while recordedDirs.count > Self.maxEntries {
+                let oldest = recordedDirs.removeFirst()
+                var resultingURL: NSURL?
+                try? FileManager.default.trashItem(at: oldest, resultingItemURL: &resultingURL)
+            }
+        } catch {
+            // Forensics capture is purely diagnostic and must never disrupt live capture.
+        }
+    }
+
+    func reset() {
+        stepIndex = 0
+        recordedDirs.removeAll()
+    }
+
+    private static func writePNG(_ image: CGImage, to url: URL) {
+        guard let dest = CGImageDestinationCreateWithURL(
+            url as CFURL,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else { return }
+        CGImageDestinationAddImage(dest, image, nil)
+        CGImageDestinationFinalize(dest)
+    }
+}
 
 private actor LiveStitchWorker {
     private var accumulator = IncrementalStitchAccumulator()
     private var thumbCache: [ObjectIdentifier: NSImage] = [:]
     private var lastAcceptedSequence: UInt64 = 0
     private var consecutiveFailures = 0
+    private let forensics = ForensicsRecorder()
 
     struct UIUpdate: Sendable {
         let previewSegments: [NSImage]?
@@ -68,8 +130,12 @@ private actor LiveStitchWorker {
         var chosenOutcome: AlignmentOutcome?
 
         // Multi-gear greedy furthest-safe hop: ONLY hop across contiguous uncompacted stream frames
-        // (`sequence - lastAcceptedSequence <= 3`) when overlap remains >= 62% of viewport height.
-        let safeHopMinOverlap = (expectedH * 62) / 100
+        // (`sequence - lastAcceptedSequence <= 3`) when overlap remains >= 62% of viewport height
+        // AND safely exceeds any active sticky footer trim + minimum body margin.
+        let activeTailTrim = accumulator.currentTailTrim
+        let minBodyMargin = max(24, expectedH / 20)
+        let safeHopMinOverlap = max((expectedH * 62) / 100, activeTailTrim + minBodyMargin)
+        let collectForensics = LongCaptureForensics.isEnabled
         if batch.entries.count >= 2 {
             for candidateIdx in stride(from: min(batch.entries.count - 1, 3), through: 1, by: -1) {
                 let entry = batch.entries[candidateIdx]
@@ -93,13 +159,19 @@ private actor LiveStitchWorker {
         let finalIdx = chosenIndex ?? 0
         let finalEntry = batch.entries[finalIdx]
         let finalPrep = prepared(at: finalIdx)
-        let finalOutcome = chosenOutcome ?? ScrollStitcher.alignmentOutcome(previous: previous, next: finalPrep)
+        let diagResult: (outcome: AlignmentOutcome, diagnostics: StitchDiagnostics?) = collectForensics
+            ? ScrollStitcher.alignmentOutcomeWithDiagnostics(previous: previous, next: finalPrep)
+            : (chosenOutcome ?? ScrollStitcher.alignmentOutcome(previous: previous, next: finalPrep), nil)
+        let finalOutcome = diagResult.outcome
         buffer.consume(count: finalIdx + 1)
 
         switch finalOutcome {
         case .stationary:
             return nil
         case .scrolledUp:
+            if let diag = diagResult.diagnostics {
+                forensics.record(previous: previous.image, next: finalPrep.image, sequence: finalEntry.sequence, diagnostics: diag, seamY: nil)
+            }
             return UIUpdate(
                 previewSegments: nil,
                 frameCount: accumulator.frameCount,
@@ -107,6 +179,9 @@ private actor LiveStitchWorker {
                 errorMessage: nil
             )
         case .noOverlap:
+            if let diag = diagResult.diagnostics {
+                forensics.record(previous: previous.image, next: finalPrep.image, sequence: finalEntry.sequence, diagnostics: diag, seamY: nil)
+            }
             consecutiveFailures += 1
             let msg = consecutiveFailures >= 3
                 ? "滚动过快超出重叠区，请稍向上回滚一点自动衔接"
@@ -120,7 +195,10 @@ private actor LiveStitchWorker {
         case let .aligned(alignment):
             guard alignment.scrollDelta >= minDelta else { return nil }
             do {
-                try accumulator.appendNext(finalPrep, alignment: alignment, allowInteriorRewind: true)
+                try accumulator.appendNext(finalPrep, alignment: alignment, allowInteriorRewind: true, requireCleanSeam: true)
+                if let diag = diagResult.diagnostics {
+                    forensics.record(previous: previous.image, next: finalPrep.image, sequence: finalEntry.sequence, diagnostics: diag, seamY: accumulator.lastSeamY)
+                }
                 lastAcceptedSequence = finalEntry.sequence
                 consecutiveFailures = 0
                 let remaining = max(0, batch.totalPending - (finalIdx + 1))
@@ -135,6 +213,9 @@ private actor LiveStitchWorker {
                     errorMessage: nil
                 )
             } catch {
+                if let diag = diagResult.diagnostics {
+                    forensics.record(previous: previous.image, next: finalPrep.image, sequence: finalEntry.sequence, diagnostics: diag, seamY: nil)
+                }
                 return UIUpdate(
                     previewSegments: nil,
                     frameCount: accumulator.frameCount,
@@ -162,6 +243,7 @@ private actor LiveStitchWorker {
         thumbCache.removeAll()
         lastAcceptedSequence = 0
         consecutiveFailures = 0
+        forensics.reset()
     }
 
     private func buildPreviewSegments() -> [NSImage] {
