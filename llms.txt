@@ -1,4 +1,4 @@
-# Screen Capture for macOS (v0.5.0)
+# Screen Capture for macOS (v0.6.1)
 
 > Screen Capture for macOS is a 100% free, open-source (Apache-2.0), Apple Developer ID notarized native macOS screenshot and scrolling long-capture application built with Swift, AppKit, and ScreenCaptureKit for Apple Silicon (macOS 14.0+).
 
@@ -19,5 +19,5 @@ brew install --cask screencapture
 - Official Website (English): https://nasadunadu.github.io/screen-capture-macos/
 - Official Website (Chinese): https://nasadunadu.github.io/screen-capture-macos/zh/
 - GitHub Repository: https://github.com/nasadunadu/screen-capture-macos
-- Latest Notarized DMG Download (v0.5.0): https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.5.0-macos-arm64.dmg
-- Release Notes: https://github.com/nasadunadu/screen-capture-macos/releases/tag/v0.5.0
+- Latest Notarized DMG Download (v0.6.1): https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.1-macos-arm64.dmg
+- Release Notes: https://github.com/nasadunadu/screen-capture-macos/releases/tag/v0.6.1
