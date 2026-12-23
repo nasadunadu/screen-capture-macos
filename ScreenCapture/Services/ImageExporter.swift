@@ -22,6 +22,7 @@ final class ImageExporter {
     private let copyImage: @MainActor (CGImage, CGFloat) -> Void
     private let applyEffects: @Sendable (CGImage, ExportOptions) -> CGImage
     private let now: () -> Date
+    private let chooseSaveDestination: @MainActor (ExportOptions, String) -> URL?
     private var reservedDestinations: Set<URL> = []
     private let formatter: DateFormatter = {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
@@ -32,11 +33,14 @@ final class ImageExporter {
         settings: AppSettings = .shared,
         copyImage: (@MainActor (CGImage) -> Void)? = nil,
         applyEffects: @escaping @Sendable (CGImage, ExportOptions) -> CGImage = { ImageEffects.apply(to: $0, options: $1) },
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        chooseSaveDestination: (@MainActor (ExportOptions, String) -> URL?)? = nil
     ) {
         self.settings = settings
         self.copyImage = copyImage.map { fn in { img, _ in fn(img) } } ?? { ImageExporter.copyProcessedImage($0, scale: $1) }
-        self.applyEffects = applyEffects; self.now = now
+        self.applyEffects = applyEffects
+        self.now = now
+        self.chooseSaveDestination = chooseSaveDestination ?? { ImageExporter.presentSavePanel(options: $0, defaultFilename: $1) }
     }
 
     func performDefaultAction(image: CGImage, scale: CGFloat? = nil) async throws -> URL? {
@@ -58,16 +62,28 @@ final class ImageExporter {
         try Task.checkCancellation()
         let resolvedScale = Self.normalizedScale(scale ?? NSScreen.main?.backingScaleFactor ?? 2)
         let options = settings.exportOptions
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [options.format == .png ? .png : .jpeg]
-        panel.nameFieldStringValue = "ScreenCapture_\(formatter.string(from: now())).\(options.format.fileExtension)"
-        panel.directoryURL = options.directoryURL
-        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        let defaultFilename = "ScreenCapture_\(formatter.string(from: now())).\(options.format.fileExtension)"
+        guard let url = chooseSaveDestination(options, defaultFilename) else { return nil }
         try Task.checkCancellation()
-        _ = try await process(image, options: options, destination: url, scale: resolvedScale)
+        let processed = try await process(image, options: options, destination: url, scale: resolvedScale)
         try Task.checkCancellation()
+        if options.copyAfterSave { copyImage(processed, resolvedScale) }
         if options.playSound { NSSound(named: "Glass")?.play() }
         return url
+    }
+
+    @MainActor
+    private static func presentSavePanel(options: ExportOptions, defaultFilename: String) -> URL? {
+        CaptureCoordinator.shared.suspendEscapeHotKey()
+        defer { CaptureCoordinator.shared.resumeEscapeHotKeyIfNeeded() }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [options.format == .png ? .png : .jpeg]
+        panel.nameFieldStringValue = defaultFilename
+        panel.directoryURL = options.directoryURL
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
     }
 
     private func process(_ image: CGImage, options: ExportOptions, destination: URL?, scale: CGFloat) async throws -> CGImage {

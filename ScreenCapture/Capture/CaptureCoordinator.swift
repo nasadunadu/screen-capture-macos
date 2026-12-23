@@ -110,8 +110,17 @@ final class CaptureCoordinator {
 
     private func acquireWorkflow() -> CaptureWorkflowToken? {
         guard let token = workflowGate.acquire() else { return nil }
-        _ = HotKeyManager.active?.register(id: escapeHotKeyID, keyCode: UInt32(kVK_Escape), modifiers: 0) { [weak self] in self?.cancelActiveWorkflow() }
+        resumeEscapeHotKeyIfNeeded()
         return token
+    }
+
+    func suspendEscapeHotKey() {
+        HotKeyManager.active?.unregister(id: escapeHotKeyID)
+    }
+
+    func resumeEscapeHotKeyIfNeeded() {
+        guard workflowGate.isActive else { return }
+        _ = HotKeyManager.active?.register(id: escapeHotKeyID, keyCode: UInt32(kVK_Escape), modifiers: 0) { [weak self] in self?.cancelActiveWorkflow() }
     }
 
     @discardableResult

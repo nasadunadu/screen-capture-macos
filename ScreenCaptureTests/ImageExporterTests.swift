@@ -119,4 +119,80 @@ final class ImageExporterTests: XCTestCase {
         XCTAssertEqual(dpiW, 144, accuracy: 1.0)
         XCTAssertEqual(dpiH, 144, accuracy: 1.0)
     }
+
+    @MainActor
+    func testSaveAsWritesChosenFileAndHonorsCopyAfterSave() async throws {
+        let suite = "ScreenCaptureTests.SaveAs.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let settings = AppSettings(defaults: defaults)
+        settings.saveDirectory = directory.path
+        settings.defaultAction = .clipboard
+        settings.copyAfterSave = false
+
+        var clipboardWrites = 0
+        var suggestedNames: [String] = []
+        let chosenURL = directory.appendingPathComponent("LongShot_Custom.png")
+        let exporter = ImageExporter(
+            settings: settings,
+            copyImage: { _ in clipboardWrites += 1 },
+            now: { Date(timeIntervalSince1970: 1_700_000_000) },
+            chooseSaveDestination: { options, defaultFilename in
+                XCTAssertEqual(options.directoryURL.standardizedFileURL, directory.standardizedFileURL)
+                suggestedNames.append(defaultFilename)
+                return chosenURL
+            }
+        )
+
+        let image = try makeImage()
+        let savedFirst = try await exporter.saveAs(image: image, scale: 2)
+        XCTAssertEqual(savedFirst, chosenURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chosenURL.path))
+        XCTAssertEqual(clipboardWrites, 0)
+        XCTAssertEqual(suggestedNames.count, 1)
+        XCTAssertTrue(suggestedNames[0].hasPrefix("ScreenCapture_"))
+        XCTAssertTrue(suggestedNames[0].hasSuffix(".png"))
+
+        settings.copyAfterSave = true
+        let secondURL = directory.appendingPathComponent("LongShot_WithCopy.png")
+        let exporterWithCopy = ImageExporter(
+            settings: settings,
+            copyImage: { _ in clipboardWrites += 1 },
+            chooseSaveDestination: { _, _ in secondURL }
+        )
+        let savedSecond = try await exporterWithCopy.saveAs(image: image, scale: 2)
+        XCTAssertEqual(savedSecond, secondURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secondURL.path))
+        XCTAssertEqual(clipboardWrites, 1)
+    }
+
+    @MainActor
+    func testSaveAsCancellationDoesNotWriteFileOrModifyClipboard() async throws {
+        let suite = "ScreenCaptureTests.SaveAsCancel.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let settings = AppSettings(defaults: defaults)
+        settings.saveDirectory = directory.path
+        settings.copyAfterSave = true
+
+        var clipboardWrites = 0
+        let exporter = ImageExporter(
+            settings: settings,
+            copyImage: { _ in clipboardWrites += 1 },
+            chooseSaveDestination: { _, _ in nil }
+        )
+
+        let saved = try await exporter.saveAs(image: try makeImage(), scale: 2)
+        XCTAssertNil(saved)
+        XCTAssertEqual(clipboardWrites, 0)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+    }
 }

@@ -264,9 +264,14 @@ final class LongCaptureSession: ObservableObject {
     @Published private(set) var frameCount = 0
     @Published private(set) var status = "正在初始化连续采集…"
     @Published private(set) var errorMessage: String?
+    @Published private(set) var isExporting = false
+    @Published private(set) var hasReadyImage = false
+
+    var canComplete: Bool { !isExporting && (frameCount > 0 || hasReadyImage) }
 
     private let context: CaptureContext
     private let service: ScreenCaptureService
+    private let exporter: ImageExporter
     private let ingressBuffer = FrameIngressBuffer()
     private let stitchWorker = LiveStitchWorker()
 
@@ -276,12 +281,14 @@ final class LongCaptureSession: ObservableObject {
     private var previewPanel, actionPanel: EditorPanel?
     private var previewView: LongCapturePreviewView?
     private var previewViewport: LongCapturePreviewViewport?
+    private var cachedFinalImage: CGImage?
     private var isRunning = false, isFinishing = false, isClosed = false
     var onFinish: (() -> Void)?
 
-    init(context: CaptureContext, service: ScreenCaptureService) {
+    init(context: CaptureContext, service: ScreenCaptureService, exporter: ImageExporter = .shared) {
         self.context = context
         self.service = service
+        self.exporter = exporter
     }
 
     func start() {
@@ -322,11 +329,23 @@ final class LongCaptureSession: ObservableObject {
     }
 
     func finish() {
+        complete(saveAs: false)
+    }
+
+    func saveAs() {
+        complete(saveAs: true)
+    }
+
+    private func complete(saveAs: Bool) {
         guard !isClosed, !isFinishing else { return }
-        guard frameCount > 0 || !ingressBuffer.isEmpty else { cancel(); return }
+        guard cachedFinalImage != nil || frameCount > 0 || !ingressBuffer.isEmpty else { cancel(); return }
         isRunning = false
         isFinishing = true
+        isExporting = true
+        errorMessage = nil
         status = "正在生成长图…"
+        startupTask?.cancel()
+        startupTask = nil
         let stream = captureStream
         captureStream = nil
         let buffer = ingressBuffer
@@ -339,23 +358,51 @@ final class LongCaptureSession: ObservableObject {
             await activeWorkerTask?.value
             do {
                 guard let self, !isClosed, !Task.isCancelled else { return }
-                guard await worker.hasContent() else { cancel(); return }
-                let image = try await worker.renderFinalImage()
-                guard !isClosed, !Task.isCancelled else { return }
-                _ = try await ImageExporter.shared.performDefaultAction(
-                    image: image,
-                    scale: context.snapshot.screen.backingScaleFactor
-                )
-                generationTask = nil
-                close()
+                self.workerTask = nil
+                let image: CGImage
+                if let existing = cachedFinalImage {
+                    image = existing
+                } else {
+                    guard await worker.hasContent() else { cancel(); return }
+                    let rendered = try await worker.renderFinalImage()
+                    guard !isClosed, !Task.isCancelled else { return }
+                    cachedFinalImage = rendered
+                    hasReadyImage = true
+                    image = rendered
+                }
+
+                let scale = context.snapshot.screen.backingScaleFactor
+                if saveAs {
+                    setPanelsVisible(false)
+                    let savedURL = try await exporter.saveAs(image: image, scale: scale)
+                    guard !isClosed, !Task.isCancelled else { return }
+                    generationTask = nil
+                    isExporting = false
+                    if savedURL != nil {
+                        close()
+                    } else {
+                        isFinishing = false
+                        setPanelsVisible(true)
+                        status = "长图已就绪（共 \(max(1, frameCount)) 帧），可保存到本地或完成"
+                    }
+                } else {
+                    _ = try await exporter.performDefaultAction(image: image, scale: scale)
+                    guard !isClosed, !Task.isCancelled else { return }
+                    generationTask = nil
+                    isExporting = false
+                    close()
+                }
             } catch is CancellationError {
                 self?.generationTask = nil
+                self?.isExporting = false
             } catch {
                 guard let self, !isClosed, !Task.isCancelled else { return }
                 generationTask = nil
                 isFinishing = false
+                isExporting = false
+                setPanelsVisible(true)
                 errorMessage = error.localizedDescription
-                status = "生成失败，可重试完成或取消"
+                status = saveAs ? "保存失败，可重试保存或完成" : "生成失败，可重试完成或取消"
                 NSSound.beep()
             }
         }
@@ -498,9 +545,24 @@ final class LongCaptureSession: ObservableObject {
         actionPanel = bar
     }
 
+    private func setPanelsVisible(_ visible: Bool) {
+        if visible {
+            guidePanels.forEach { $0.orderFrontRegardless() }
+            previewPanel?.orderFrontRegardless()
+            actionPanel?.orderFrontRegardless()
+        } else {
+            guidePanels.forEach { $0.orderOut(nil) }
+            previewPanel?.orderOut(nil)
+            actionPanel?.orderOut(nil)
+        }
+    }
+
     private func close() {
         guard !isClosed else { return }
         isClosed = true
+        isExporting = false
+        hasReadyImage = false
+        cachedFinalImage = nil
         ingressBuffer.cancelAndClear()
         [startupTask, workerTask].forEach { $0?.cancel() }
         startupTask = nil; workerTask = nil
