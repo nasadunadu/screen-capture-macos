@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.0-macos-arm64.dmg"><strong>⬇️ Download DMG (v0.6.0 · Apple Silicon)</strong></a>
+  <a href="https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.1-macos-arm64.dmg"><strong>⬇️ Download DMG (v0.6.1 · Apple Silicon)</strong></a>
   &nbsp;·&nbsp;
   <a href="#install"><strong>🍺 Install via Homebrew</strong></a>
   &nbsp;·&nbsp;
@@ -31,7 +31,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/hero-showcase-en.svg" width="100%" alt="Screen Capture v0.6.0 — Region Annotation, Privacy Redaction &amp; 60fps Scrolling Long Capture">
+  <img src="docs/images/hero-showcase-en.svg" width="100%" alt="Screen Capture v0.6.1 — Region Annotation, Privacy Redaction &amp; 60fps Scrolling Long Capture">
 </p>
 
 > 💡 **If Screen Capture saves you from bloated screenshot subscriptions or scrolling-stitch failures, please click ⭐ Star at the top-right to help more Mac users discover it!**
@@ -48,7 +48,7 @@ Many macOS screenshot utilities start simple and gradually turn into bloated sub
 
 ### How It Compares
 
-| Dimension | **Screen Capture (`v0.6.0`)** | macOS Built-in (`Cmd+Shift+4`) | Freemium Tools (`iShot / Xnip`) | Commercial Tools (`CleanShot X / Shottr`) |
+| Dimension | **Screen Capture (`v0.6.1`)** | macOS Built-in (`Cmd+Shift+4`) | Freemium Tools (`iShot / Xnip`) | Commercial Tools (`CleanShot X / Shottr`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Price & License** | **100% Free & Open Source (`Apache-2.0`)** | Free (System Built-in) | Closed-source Freemium / VIP Paywalls | Paid License (\$12–\$29+) / Closed-source |
 | **Scrolling Long Capture** | **Yes — 60fps Subpixel Zero-Ghosting + Retina Live Preview** | ❌ Not supported | ⚠️ Often stalls or duplicates sticky footers / watermarked | ✅ Supported |
@@ -70,14 +70,16 @@ brew install --cask screencapture
 
 ### Option 2: Direct DMG Download
 
-1. Download **[ScreenCapture-0.6.0-macos-arm64.dmg](https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.0-macos-arm64.dmg)** (or the fallback `.zip` from [GitHub Releases](https://github.com/nasadunadu/screen-capture-macos/releases/latest)).
+1. Download **[ScreenCapture-0.6.1-macos-arm64.dmg](https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.1-macos-arm64.dmg)** (or the fallback `.zip` from [GitHub Releases](https://github.com/nasadunadu/screen-capture-macos/releases/latest)).
 2. Open the DMG and drag **ScreenCapture** into **Applications**.
 3. Launch **ScreenCapture** — it is signed with an Apple Developer ID and notarized by Apple, so Gatekeeper opens it cleanly without terminal workarounds.
 
 ---
 
-## Key Highlights in `v0.6.0`
+## Key Highlights in `v0.6.1`
 
+- **Direct Save-to-Local on Scrolling Long Capture (`LongCaptureActionBarView`)**:
+  - Adds a dedicated **Save to Local** action beside Cancel and Confirm on the long-capture bar, caches the stitched full-resolution image across `NSSavePanel` cancellations so captures are never lost on `Escape`, and honors `copyAfterSave`.
 - **60fps Subpixel Zero-Ghosting Long Capture Engine (`ScrollStitcher`)**:
   - Upgrades live scrolling capture to 60 fps with consistent BGRA/color-space normalization across Frame 0 and stream frames.
   - Evaluates 5-phase subpixel shifts (`-0.5` to `+0.5`) at 1:1 native resolution with gradient-weighted foreground scoring, peak-uniqueness checks, and clean interior seam selection (`chooseCleanInteriorSeam`) to eliminate text-stroke cuts, floating-button artifacts, and sticky-footer drift.
@@ -85,7 +87,7 @@ brew install --cask screencapture
   - Anchors horizontal preview width to the container's physical Retina pixels (`1.15x` native pass-through) and slices tall output into GPU-safe `2,048 px` tiles, rendering only the rolling visible window with zero blurriness regardless of scroll length.
 - **Privacy Redaction Engine & Flat Toolbar Icons (`RedactionRenderer`)**:
   - Full-resolution Display P3 / sRGB privacy redaction supporting **Pixelate**, **Blur**, **Solid Black**, and **Solid White** in both **Rectangle** and **Brush** modes, paired with crisp flat `@1x`/`@2x` toolbar icon assets.
-- **Strict Local-Only Architecture & 141 Automated Tests**: No WebViews, no accounts, no analytics, no cloud uploads, and zero third-party runtime dependencies — verified by 141 deterministic unit and real-world stress tests.
+- **Strict Local-Only Architecture & 145 Automated Tests**: No WebViews, no accounts, no analytics, no cloud uploads, and zero third-party runtime dependencies — verified by 145 deterministic unit and real-world stress tests.
 
 <p align="center">
   <img src="docs/images/settings.png" width="820" alt="Native Screen Capture settings with editable shortcuts">
@@ -124,7 +126,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-Run the full validation suite (property-list lint, 141 deterministic unit tests, static analysis, `arm64` Release build, and DMG/ZIP packaging smoke test):
+Run the full validation suite (property-list lint, 145 deterministic unit tests, static analysis, `arm64` Release build, and DMG/ZIP packaging smoke test):
 
 ```sh
 ./scripts/ci.sh
@@ -140,7 +142,7 @@ Run the full validation suite (property-list lint, 141 deterministic unit tests,
 - `ScreenCapture/LongCapture` — Stream collection, sticky-edge overlap matching, and `1:1` pixel stitching
 - `ScreenCapture/Services` — Export pipeline, permission recovery, and global Carbon/AppKit hotkeys
 - `ScreenCapture/Settings` — Local `UserDefaults` preferences and shortcut recorder
-- `ScreenCaptureTests` — 141 deterministic unit and regression tests
+- `ScreenCaptureTests` — 145 deterministic unit and regression tests
 - `Casks/screencapture.rb` — Official Homebrew Cask formula
 
 ## Contributing &amp; License

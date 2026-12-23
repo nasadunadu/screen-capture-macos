@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1]
+
+### Added
+
+- Added a dedicated **Save to Local (`toolbar_save_as`)** button directly to the scrolling long-capture floating action bar (`LongCaptureActionBarView` + `LongCaptureSession.saveAs()`), aligning the right-hand `Save → Cancel → Confirm` workflow with the regular screenshot toolbar.
+- Cached the stitched full-resolution `CGImage` in `LongCaptureSession` before presenting `NSSavePanel` so dismissing or cancelling the save dialog restores the action bar cleanly without losing the stitched long capture or re-stitching frames.
+
+### Fixed
+
+- Elevated `NSSavePanel` above `.screenSaver`-level capture overlays (`ImageExporter.presentSavePanel`), temporarily hid long-capture mask and preview panels while choosing a destination, suspended the global workflow `Escape` hotkey while the modal save dialog is open, and honored `copyAfterSave` during explicit Save As exports.
+
 ## [0.6.0]
 
 ### Added

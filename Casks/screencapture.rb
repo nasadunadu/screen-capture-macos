@@ -1,6 +1,6 @@
 cask "screencapture" do
-  version "0.6.0"
-  sha256 "1bde7c4e1ca2b4ced0b8accc834a006fc3a77bc5cd03f831f3a27bf42a0e15ce"
+  version "0.6.1"
+  sha256 "87597ffadf709f49360c727223586ef6a12e9d0c4f7a81ff450e4f667d289850"
 
   url "https://github.com/nasadunadu/screen-capture-macos/releases/download/v#{version}/ScreenCapture-#{version}-macos-arm64.dmg"
   name "Screen Capture"
