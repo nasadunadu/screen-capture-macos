@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.0-macos-arm64.dmg"><strong>⬇️ 立即下载 DMG 安装包 (v0.6.0 · Apple Silicon)</strong></a>
+  <a href="https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.1-macos-arm64.dmg"><strong>⬇️ 立即下载 DMG 安装包 (v0.6.1 · Apple Silicon)</strong></a>
   &nbsp;·&nbsp;
   <a href="#安装方式"><strong>🍺 Homebrew 一键安装</strong></a>
   &nbsp;·&nbsp;
@@ -31,7 +31,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/hero-showcase.svg" width="100%" alt="Screen Capture v0.6.0 — 隐私打码标注、60fps 亚像素零重影长图与 Retina 高清预览">
+  <img src="docs/images/hero-showcase.svg" width="100%" alt="Screen Capture v0.6.1 — 隐私打码标注、60fps 亚像素零重影长图与一键保存到本地">
 </p>
 
 > 💡 **如果这款纯粹、无套路的开源截图工具帮到了你，请点击右上角 ⭐ Star 支持项目，让更多饱受付费墙与长截图卡死困扰的 Mac 用户看到它！**
@@ -48,7 +48,7 @@ Mac 上的第三方截图软件大多走上了同一个怪圈：早期靠免费�
 
 ### 与主流 Mac 截图工具横向对比
 
-| 核心维度 | **Screen Capture (`v0.6.0`)** | macOS 系统自带 (`Cmd+Shift+4`) | 免费增值工具 (`iShot / Xnip`) | 商业付费工具 (`CleanShot X / Shottr`) |
+| 核心维度 | **Screen Capture (`v0.6.1`)** | macOS 系统自带 (`Cmd+Shift+4`) | 免费增值工具 (`iShot / Xnip`) | 商业付费工具 (`CleanShot X / Shottr`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **费用与开源协议** | **100% 免费开源 (`Apache-2.0`)** | 免费（系统内置） | 闭源内购 / 会员弹窗 / 长图水印 | 付费买断或订阅（\$12–\$29+）/ 闭源 |
 | **滚动长截图能力** | **60fps 亚像素零重影拼接 + Retina 实时分片预览** | ❌ 不支持 | ⚠️ 吸底栏易重复残留 / 滚屏中段易卡死 | ✅ 支持 |
@@ -70,14 +70,16 @@ brew install --cask screencapture
 
 ### 方式二：直接下载已公证 DMG 安装包
 
-1. 点击下载 **[ScreenCapture-0.6.0-macos-arm64.dmg](https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.0-macos-arm64.dmg)**（也可在 [GitHub Releases](https://github.com/nasadunadu/screen-capture-macos/releases/latest) 下载备用 `.zip`）。
+1. 点击下载 **[ScreenCapture-0.6.1-macos-arm64.dmg](https://github.com/nasadunadu/screen-capture-macos/releases/latest/download/ScreenCapture-0.6.1-macos-arm64.dmg)**（也可在 [GitHub Releases](https://github.com/nasadunadu/screen-capture-macos/releases/latest) 下载备用 `.zip`）。
 2. 双击打开 DMG，将 **ScreenCapture** 拖入 **Applications（应用程序）** 文件夹。
 3. 直接双击启动——安装包已通过 Apple 官方 Developer ID 签名与公证（Notarized），macOS Gatekeeper 直接放行，无需任何终端绕过命令。
 
 ---
 
-## `v0.6.0` 四大工程级升级亮点
+## `v0.6.1` 核心工程级升级亮点
 
+- **滚动长截图直接支持「保存到本地」与无损缓存回退（`LongCaptureActionBarView`）**：
+  - 长图底部悬浮操作栏补齐**「保存到本地 · 取消 · 完成」**完整三键闭环；拼合后的全分辨率长图自动驻留会话缓存，在系统存储弹窗中按 `Escape` 或取消仅退回操作栏、绝不误丢已拼好的长图，并完整遵循“保存文件时同时复制到剪贴板”偏好。
 - **60fps 亚像素零重影长图拼接引擎重构（`ScrollStitcher`）**：
   - 将滚动采集流提升至 60fps，并统一首帧与流帧的 BGRA / 色彩空间归一化（`normalizedFrameImage`），杜绝跨帧色彩漂移；
   - 引入 1:1 原生像素 5 相位亚像素扫描（`-0.5` ~ `+0.5`）、梯度加权前景残差评分、峰值唯一性校验与纯净内部接缝选点（`chooseCleanInteriorSeam`），根治文本腰斩、亚像素重影、悬浮按钮残留与吸底栏漂移。
@@ -85,7 +87,7 @@ brew install --cask screencapture
   - 锚定右侧预览容器物理像素宽度（`1.15x` 原生直通不劣化重采样），将超长图按 GPU 安全的 `2,048 px` 切片缓存并仅渲染底部滚动可视窗口，无论滚多长预览始终保持 Retina 级锐利。
 - **隐私打码涂抹引擎与全新扁平图标工具条（`RedactionRenderer`）**：
   - 新增马赛克、高斯模糊、涂黑、涂白四种效果与框选/涂抹双形态打码，完整保留 Display P3 / sRGB 色彩空间与可调强度/画笔档位；搭配全新高分扁平图标工具条。
-- **纯粹本地优先架构与 141 项自动化验证**：无 WebView、无账号体系、无遥测统计、无第三方运行时依赖，全量通过 141 项单元测试与真实滚动压测。
+- **纯粹本地优先架构与 145 项自动化验证**：无 WebView、无账号体系、无遥测统计、无第三方运行时依赖，全量通过 145 项单元测试与真实滚动压测。
 
 <p align="center">
   <img src="docs/images/settings.png" width="820" alt="原生设置页面与可编辑快捷键">
@@ -124,7 +126,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-执行完整本地质量门禁（配置文件校验、141 项确定性单元测试、Xcode 静态分析、`arm64` Release 构建与 DMG/ZIP 打包冒烟测试）：
+执行完整本地质量门禁（配置文件校验、145 项确定性单元测试、Xcode 静态分析、`arm64` Release 构建与 DMG/ZIP 打包冒烟测试）：
 
 ```sh
 ./scripts/ci.sh
