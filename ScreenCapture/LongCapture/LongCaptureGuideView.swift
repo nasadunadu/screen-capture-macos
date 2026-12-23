@@ -27,16 +27,17 @@ enum LongCaptureLayout {
     }
 
     static func actionBarFrame(visibleFrame: CGRect, selectionFrame: CGRect) -> CGRect {
-        let h: CGFloat = 62, prefW = min(max(280, selectionFrame.width * 0.68), min(460, visibleFrame.width - 16))
+        let h: CGFloat = 62, prefW = min(max(356, selectionFrame.width * 0.74), min(500, visibleFrame.width - 16))
         let cx = min(max(selectionFrame.midX - prefW / 2, visibleFrame.minX + 8), visibleFrame.maxX - prefW - 8)
         let belowY = selectionFrame.minY - h - 8, aboveY = selectionFrame.maxY + 8
         let rSpace = visibleFrame.maxX - selectionFrame.maxX - 8, lSpace = selectionFrame.minX - visibleFrame.minX - 8
         if belowY >= visibleFrame.minY { return CGRect(x: cx, y: belowY, width: prefW, height: h) }
         if aboveY + h <= visibleFrame.maxY { return CGRect(x: cx, y: aboveY, width: prefW, height: h) }
-        if rSpace >= 180 { return CGRect(x: selectionFrame.maxX + 8, y: max(visibleFrame.minY + 8, selectionFrame.minY), width: min(prefW, rSpace), height: h) }
-        if lSpace >= 180 { let w = min(prefW, lSpace); return CGRect(x: selectionFrame.minX - w - 8, y: max(visibleFrame.minY + 8, selectionFrame.minY), width: w, height: h) }
-        let cw = min(320, max(120, selectionFrame.width - 16))
-        return CGRect(x: selectionFrame.maxX - cw - 8, y: selectionFrame.minY + 8, width: cw, height: h)
+        if rSpace >= 220 { return CGRect(x: selectionFrame.maxX + 8, y: max(visibleFrame.minY + 8, selectionFrame.minY), width: min(prefW, rSpace), height: h) }
+        if lSpace >= 220 { let w = min(prefW, lSpace); return CGRect(x: selectionFrame.minX - w - 8, y: max(visibleFrame.minY + 8, selectionFrame.minY), width: w, height: h) }
+        let cw = min(380, max(240, min(visibleFrame.width - 16, max(240, selectionFrame.width - 16))))
+        let ix = min(max(selectionFrame.maxX - cw - 8, visibleFrame.minX + 8), visibleFrame.maxX - cw - 8)
+        return CGRect(x: ix, y: max(visibleFrame.minY + 8, selectionFrame.minY + 8), width: cw, height: h)
     }
 }
 
